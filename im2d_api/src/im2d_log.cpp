@@ -41,11 +41,9 @@ using namespace std;
 static int rga_log_enable_property_get(void);
 static int rga_log_level_property_get(void);
 
-RGA_THREAD_LOCAL char g_rga_err_str[IM_ERR_MSG_LEN] = "The current error message is empty!";
-
 #ifdef __cplusplus
-static atomic_int g_log_en = ATOMIC_VAR_INIT(rga_log_enable_property_get());
-static atomic_int g_log_level = ATOMIC_VAR_INIT(rga_log_level_property_get());
+static atomic_int g_log_en = {rga_log_enable_property_get()};
+static atomic_int g_log_level = {rga_log_level_property_get()};
 static size_t g_start_time = rga_get_current_time_ms();
 #else
 static atomic_int g_log_en = 0;
@@ -53,8 +51,8 @@ static atomic_int g_log_level = 0;
 static size_t g_start_time = 0;
 
 __attribute__((constructor)) static void rga_set_start_time_ms() {
-    g_log_en = ATOMIC_VAR_INIT(rga_log_enable_property_get());
-    g_log_level = ATOMIC_VAR_INIT(rga_log_level_property_get());
+    g_log_en = rga_log_enable_property_get();
+    g_log_level = rga_log_level_property_get();
     g_start_time = rga_get_current_time_ms();
 }
 #endif
@@ -81,7 +79,7 @@ int rga_error_msg_set(const char* format, ...) {
     va_list ap;
 
     va_start(ap, format);
-    ret = vsnprintf(g_rga_err_str, IM_ERR_MSG_LEN, format, ap);
+    ret = vsnprintf(rga_get_thread_state()->last_error, IM_ERR_MSG_LEN, format, ap);
     va_end(ap);
 
     return ret;

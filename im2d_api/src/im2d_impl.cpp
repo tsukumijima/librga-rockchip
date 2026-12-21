@@ -26,11 +26,14 @@
 #include <stdio.h>
 #include <stdbool.h>
 #include <string.h>
+#include <unistd.h>
 #include <errno.h>
 #include <math.h>
+#include <inttypes.h>
 
 #include "im2d.h"
 #include "im2d_job.h"
+#include "im2d_csc.h"
 #include "im2d_log.h"
 #include "im2d_hardware.h"
 #include "im2d_debugger.h"
@@ -50,7 +53,12 @@
 using namespace android;
 #endif
 
+#define RGA_TASK_BUFFER_SRC_EN      (0x1U << 0)
+#define RGA_TASK_BUFFER_SRC1_EN     (0x1U << 1)
+#define RGA_TASK_BUFFER_DST_EN      (0x1U << 2)
+
 #define MAX(n1, n2) ((n1) > (n2) ? (n1) : (n2))
+#define MIN(n1, n2) ((n1) < (n2) ? (n1) : (n2))
 #define GET_GCD(n1, n2) \
     ({ \
         int i; \
@@ -68,7 +76,327 @@ using namespace android;
 #endif
 #endif
 
-RGA_THREAD_LOCAL im_context_t g_im2d_context;
+union rga2_cfa_ctrl0 {
+    uint32_t value;
+    struct {
+        uint32_t reserved:1;            // 0
+        uint32_t sw_cfa_bcsh_lut_en:1;  // 1
+        uint32_t sw_cfa_midflt_en:1;    // 2
+        uint32_t sw_cfa_highpass_en:1;  // 3
+        uint32_t sw_cfa_panel_mode:1;   // 4
+        uint32_t sw_cfa_c2p_id:3;       // 7:5
+        uint32_t sw_cfa_r2y_mode:2;     // 9:8
+        uint32_t sw_cfa_r2y_clip:1;     // 10
+        uint32_t reserved1:1;           // 11
+        uint32_t sw_cfa_sat_gain:8;     // 19:12
+    } bits;
+};
+
+union rga2_cfa_ctrl1 {
+    uint32_t value;
+    struct {
+        uint32_t sw_cfa_dither_en:1;        // 0
+        uint32_t sw_cfa_modulate_lps_en:1;  // 1
+        uint32_t sw_cfa_modulate_hps_en:1;  // 2
+        uint32_t sw_cfa_modulate_err_en:1;  // 3
+        uint32_t sw_cfa_cfa_mode:2;         // 5:4
+        uint32_t sw_cfa_clr_low4bit_en:1;   // 6
+        uint32_t sw_cfa_comps_en:1;         // 7
+        uint32_t sw_cfa_out_fmt:2;          // 9:8
+        uint32_t sw_cfa_pat_out_en:1;       // 10
+        uint32_t reserved:5;                // 15:11
+        uint32_t sw_cfa_sharp_level:7;      // 22:16
+        uint32_t reserved1:1;               // 23
+        uint32_t sw_cfa_comps_level:6;      // 29:24
+    } bits;
+};
+
+union rga2_cfa_edcoef05 {
+    uint32_t value;
+    struct {
+        uint32_t sw_cfa_dither_coe0:5;   // 4:0
+        uint32_t sw_cfa_dither_coe1:5;   // 9:5
+        uint32_t sw_cfa_dither_coe2:5;   // 14:10
+        uint32_t sw_cfa_dither_coe3:5;   // 19:15
+        uint32_t sw_cfa_dither_coe4:5;   // 24:20
+        uint32_t sw_cfa_dither_coe5:5;   // 29:25
+    } bits;
+};
+
+union rga2_cfa_edcoef6b {
+    uint32_t value;
+    struct {
+        uint32_t sw_cfa_dither_coe6:5;   // 4:0
+        uint32_t sw_cfa_dither_coe7:5;   // 9:5
+        uint32_t sw_cfa_dither_coe8:5;   // 14:10
+        uint32_t sw_cfa_dither_coe9:5;   // 19:15
+        uint32_t sw_cfa_dither_coe10:5;  // 24:20
+        uint32_t sw_cfa_dither_coe11:5;  // 29:25
+    } bits;
+};
+
+union rga2_cfa_apattern {
+    uint32_t value;
+    struct {
+        uint32_t sw_cfa_c2p_apattern0:2;  // 1:0
+        uint32_t sw_cfa_c2p_apattern1:2;  // 3:2
+        uint32_t sw_cfa_c2p_apattern2:2;  // 5:4
+        uint32_t sw_cfa_c2p_apattern3:2;  // 7:6
+        uint32_t sw_cfa_c2p_apattern4:2;  // 9:8
+        uint32_t sw_cfa_c2p_apattern5:2;  // 11:10
+        uint32_t sw_cfa_c2p_apattern6:2;  // 13:12
+        uint32_t sw_cfa_c2p_apattern7:2;  // 15:14
+        uint32_t sw_cfa_c2p_apattern8:2;  // 17:16
+        uint32_t sw_cfa_c2p_apattern9:2;  // 19:18
+        uint32_t sw_cfa_c2p_apattern10:2; // 21:20
+        uint32_t sw_cfa_c2p_apattern11:2; // 23:22
+        uint32_t sw_cfa_c2p_apattern12:2; // 25:24
+        uint32_t sw_cfa_c2p_apattern13:2; // 27:26
+        uint32_t sw_cfa_c2p_apattern14:2; // 29:28
+        uint32_t sw_cfa_c2p_apattern15:2; // 31:30
+    } bits;
+};
+
+enum RGA2_CFA_PANEL_MODE {
+    RGA2_CFA_PATTERN_GRAY_PANEL = 0,
+    RGA2_CFA_PATTERN_COLOR_PANEL = 1,
+};
+
+enum RGA2_CFA_C2P_ID {
+    RGA2_CFA_C2P_ID_3x3 = 0,
+    RGA2_CFA_C2P_ID_2x6 = 1,
+    RGA2_CFA_C2P_ID_2x2 = 2,
+    RGA2_CFA_C2P_ID_GRAY = 3,
+};
+
+enum RGA2_CFA_APATTERN {
+    RGA2_CFA_APATTERN_R = 0,
+    RGA2_CFA_APATTERN_G = 1,
+    RGA2_CFA_APATTERN_B = 2,
+    RGA2_CFA_APATTERN_W = 3,
+};
+
+enum RGA2_CFA_R2Y_MODE {
+    RGA2_CFA_R2Y_MODE_BT601_FULL_RANGE = 0,
+    RGA2_CFA_R2Y_MODE_BT601_LIMIT_RANGE = 1,
+    RGA2_CFA_R2Y_MODE_BT709_LIMIT_RANGE = 2,
+};
+
+enum RGA2_CFA_MODE {
+    RGA2_CFA_MODE_NORMAL = 0,
+    RGA2_CFA_MODE_REGAL = 1,
+    RGA2_CFA_MODE_A2 = 2,
+};
+
+enum RGA2_CFA_OUT_FMT {
+    RGA2_CFA_8BIT = 0,
+    RGA2_CFA_4BIT = 1,
+    RGA2_CFA_1BIT = 2,
+};
+
+struct rga_cfa_c2p_info {
+    IM_CFA_PATTERN pattern;
+    uint8_t panel_mode;
+    uint8_t c2p_id;
+    union rga2_cfa_apattern apattern;
+    uint32_t dither_coe05;
+    uint32_t dither_coe6b;
+    const char* name;
+};
+
+const struct rga_cfa_c2p_info g_pattern_table[] = {
+    {
+        .pattern = IM_CFA_PATTERN_GRAY,
+        .panel_mode = RGA2_CFA_PATTERN_GRAY_PANEL,
+        .c2p_id = RGA2_CFA_C2P_ID_GRAY,
+        .apattern = (union rga2_cfa_apattern){ .value = 0 },
+        .dither_coe05 = 0x4A3000E,
+        .dither_coe6b = 0x0,
+        .name = "Gray"
+    },
+    {
+        .pattern = IM_CFA_PATTERN_3x3_RGBGBRBRG,
+        .panel_mode = RGA2_CFA_PATTERN_COLOR_PANEL,
+        .c2p_id = RGA2_CFA_C2P_ID_3x3,
+        .apattern = (union rga2_cfa_apattern){
+            .bits = {
+                .sw_cfa_c2p_apattern0 = RGA2_CFA_APATTERN_R,
+                .sw_cfa_c2p_apattern1 = RGA2_CFA_APATTERN_G,
+                .sw_cfa_c2p_apattern2 = RGA2_CFA_APATTERN_B,
+                .sw_cfa_c2p_apattern3 = RGA2_CFA_APATTERN_G,
+                .sw_cfa_c2p_apattern4 = RGA2_CFA_APATTERN_B,
+                .sw_cfa_c2p_apattern5 = RGA2_CFA_APATTERN_R,
+                .sw_cfa_c2p_apattern6 = RGA2_CFA_APATTERN_B,
+                .sw_cfa_c2p_apattern7 = RGA2_CFA_APATTERN_R,
+                .sw_cfa_c2p_apattern8 = RGA2_CFA_APATTERN_G,
+            },
+        },
+        .dither_coe05 = 0x6338443,
+        .dither_coe6b = 0x2310444,
+        .name = "3x3_RGBGBRBRG"
+    },
+    {
+        .pattern = IM_CFA_PATTERN_3x3_GBRBRGRGB,
+        .panel_mode = RGA2_CFA_PATTERN_COLOR_PANEL,
+        .c2p_id = RGA2_CFA_C2P_ID_3x3,
+        .apattern = (union rga2_cfa_apattern){
+            .bits = {
+                .sw_cfa_c2p_apattern0 = RGA2_CFA_APATTERN_G,
+                .sw_cfa_c2p_apattern1 = RGA2_CFA_APATTERN_B,
+                .sw_cfa_c2p_apattern2 = RGA2_CFA_APATTERN_R,
+                .sw_cfa_c2p_apattern3 = RGA2_CFA_APATTERN_B,
+                .sw_cfa_c2p_apattern4 = RGA2_CFA_APATTERN_R,
+                .sw_cfa_c2p_apattern5 = RGA2_CFA_APATTERN_G,
+                .sw_cfa_c2p_apattern6 = RGA2_CFA_APATTERN_R,
+                .sw_cfa_c2p_apattern7 = RGA2_CFA_APATTERN_G,
+                .sw_cfa_c2p_apattern8 = RGA2_CFA_APATTERN_B,
+            },
+        },
+        .dither_coe05 = 0x6338443,
+        .dither_coe6b = 0x2310444,
+        .name = "3x3_GBRBRGRGB"
+    },
+    {
+        .pattern = IM_CFA_PATTERN_3x3_RBGGRBBGR,
+        .panel_mode = RGA2_CFA_PATTERN_COLOR_PANEL,
+        .c2p_id = RGA2_CFA_C2P_ID_3x3,
+        .apattern = (union rga2_cfa_apattern){
+            .bits = {
+                .sw_cfa_c2p_apattern0 = RGA2_CFA_APATTERN_R,
+                .sw_cfa_c2p_apattern1 = RGA2_CFA_APATTERN_B,
+                .sw_cfa_c2p_apattern2 = RGA2_CFA_APATTERN_G,
+                .sw_cfa_c2p_apattern3 = RGA2_CFA_APATTERN_G,
+                .sw_cfa_c2p_apattern4 = RGA2_CFA_APATTERN_R,
+                .sw_cfa_c2p_apattern5 = RGA2_CFA_APATTERN_B,
+                .sw_cfa_c2p_apattern6 = RGA2_CFA_APATTERN_B,
+                .sw_cfa_c2p_apattern7 = RGA2_CFA_APATTERN_G,
+                .sw_cfa_c2p_apattern8 = RGA2_CFA_APATTERN_R,
+            },
+        },
+        .dither_coe05 = 0xE411043,
+        .dither_coe6b = 0x4110C21,
+        .name = "3x3_RBGGRBBGR"
+    },
+    {
+        .pattern = IM_CFA_PATTERN_3x3_BRGRGBGBR,
+        .panel_mode = RGA2_CFA_PATTERN_COLOR_PANEL,
+        .c2p_id = RGA2_CFA_C2P_ID_3x3,
+        .apattern = (union rga2_cfa_apattern){
+            .bits = {
+                .sw_cfa_c2p_apattern0 = RGA2_CFA_APATTERN_B,
+                .sw_cfa_c2p_apattern1 = RGA2_CFA_APATTERN_R,
+                .sw_cfa_c2p_apattern2 = RGA2_CFA_APATTERN_G,
+                .sw_cfa_c2p_apattern3 = RGA2_CFA_APATTERN_R,
+                .sw_cfa_c2p_apattern4 = RGA2_CFA_APATTERN_G,
+                .sw_cfa_c2p_apattern5 = RGA2_CFA_APATTERN_B,
+                .sw_cfa_c2p_apattern6 = RGA2_CFA_APATTERN_G,
+                .sw_cfa_c2p_apattern7 = RGA2_CFA_APATTERN_B,
+                .sw_cfa_c2p_apattern8 = RGA2_CFA_APATTERN_R,
+            },
+        },
+        .dither_coe05 = 0x6338443,
+        .dither_coe6b = 0x2310444,
+        .name = "3x3_BRGRGBGBR"
+    },
+    {
+        .pattern = IM_CFA_PATTERN_3x3_BGRRBGGRB,
+        .panel_mode = RGA2_CFA_PATTERN_COLOR_PANEL,
+        .c2p_id = RGA2_CFA_C2P_ID_3x3,
+        .apattern = (union rga2_cfa_apattern){
+            .bits = {
+                .sw_cfa_c2p_apattern0 = RGA2_CFA_APATTERN_B,
+                .sw_cfa_c2p_apattern1 = RGA2_CFA_APATTERN_G,
+                .sw_cfa_c2p_apattern2 = RGA2_CFA_APATTERN_R,
+                .sw_cfa_c2p_apattern3 = RGA2_CFA_APATTERN_R,
+                .sw_cfa_c2p_apattern4 = RGA2_CFA_APATTERN_B,
+                .sw_cfa_c2p_apattern5 = RGA2_CFA_APATTERN_G,
+                .sw_cfa_c2p_apattern6 = RGA2_CFA_APATTERN_G,
+                .sw_cfa_c2p_apattern7 = RGA2_CFA_APATTERN_R,
+                .sw_cfa_c2p_apattern8 = RGA2_CFA_APATTERN_B,
+            },
+        },
+        .dither_coe05 = 0xE411043,
+        .dither_coe6b = 0x4110C21,
+        .name = "3x3_BGRRBGGRB"
+    },
+    {
+        .pattern = IM_CFA_PATTERN_3x3_GRBBGRRBG,
+        .panel_mode = RGA2_CFA_PATTERN_COLOR_PANEL,
+        .c2p_id = RGA2_CFA_C2P_ID_3x3,
+        .apattern = (union rga2_cfa_apattern){
+            .bits = {
+                .sw_cfa_c2p_apattern0 = RGA2_CFA_APATTERN_G,
+                .sw_cfa_c2p_apattern1 = RGA2_CFA_APATTERN_R,
+                .sw_cfa_c2p_apattern2 = RGA2_CFA_APATTERN_B,
+                .sw_cfa_c2p_apattern3 = RGA2_CFA_APATTERN_B,
+                .sw_cfa_c2p_apattern4 = RGA2_CFA_APATTERN_G,
+                .sw_cfa_c2p_apattern5 = RGA2_CFA_APATTERN_R,
+                .sw_cfa_c2p_apattern6 = RGA2_CFA_APATTERN_R,
+                .sw_cfa_c2p_apattern7 = RGA2_CFA_APATTERN_B,
+                .sw_cfa_c2p_apattern8 = RGA2_CFA_APATTERN_G,
+            },
+        },
+        .dither_coe05 = 0xE411043,
+        .dither_coe6b = 0x4110C21,
+        .name = "3x3_GRBBGRRBG"
+    },
+    {
+        .pattern = IM_CFA_PATTERN_2x2_BWGR,
+        .panel_mode = RGA2_CFA_PATTERN_COLOR_PANEL,
+        .c2p_id = RGA2_CFA_C2P_ID_2x2,
+        .apattern = (union rga2_cfa_apattern){
+            .bits = {
+                .sw_cfa_c2p_apattern0 = RGA2_CFA_APATTERN_B,
+                .sw_cfa_c2p_apattern1 = RGA2_CFA_APATTERN_W,
+                .sw_cfa_c2p_apattern2 = RGA2_CFA_APATTERN_G,
+                .sw_cfa_c2p_apattern3 = RGA2_CFA_APATTERN_R,
+            },
+        },
+        .dither_coe05 = 0x44104A4,
+        .dither_coe6b = 0x6128461,
+        .name = "2x2_BWGR"
+    },
+    {
+        .pattern = IM_CFA_PATTERN_2x2_RGWB,
+        .panel_mode = RGA2_CFA_PATTERN_COLOR_PANEL,
+        .c2p_id = RGA2_CFA_C2P_ID_2x2,
+        .apattern = (union rga2_cfa_apattern){
+            .bits = {
+                .sw_cfa_c2p_apattern0 = RGA2_CFA_APATTERN_R,
+                .sw_cfa_c2p_apattern1 = RGA2_CFA_APATTERN_G,
+                .sw_cfa_c2p_apattern2 = RGA2_CFA_APATTERN_W,
+                .sw_cfa_c2p_apattern3 = RGA2_CFA_APATTERN_B,
+            },
+        },
+        .dither_coe05 = 0x44104A4,
+        .dither_coe6b = 0x6128461,
+        .name = "2x2_RGWB"
+    },
+    {
+        .pattern = IM_CFA_PATTERN_2x6_GBBRRGRRGGBB,
+        .panel_mode = RGA2_CFA_PATTERN_COLOR_PANEL,
+        .c2p_id = RGA2_CFA_C2P_ID_2x6,
+        .apattern = (union rga2_cfa_apattern){
+            .bits = {
+                .sw_cfa_c2p_apattern0 = RGA2_CFA_APATTERN_G,
+                .sw_cfa_c2p_apattern1 = RGA2_CFA_APATTERN_B,
+                .sw_cfa_c2p_apattern2 = RGA2_CFA_APATTERN_B,
+                .sw_cfa_c2p_apattern3 = RGA2_CFA_APATTERN_R,
+                .sw_cfa_c2p_apattern4 = RGA2_CFA_APATTERN_R,
+                .sw_cfa_c2p_apattern5 = RGA2_CFA_APATTERN_G,
+                .sw_cfa_c2p_apattern6 = RGA2_CFA_APATTERN_R,
+                .sw_cfa_c2p_apattern7 = RGA2_CFA_APATTERN_R,
+                .sw_cfa_c2p_apattern8 = RGA2_CFA_APATTERN_G,
+                .sw_cfa_c2p_apattern9 = RGA2_CFA_APATTERN_G,
+                .sw_cfa_c2p_apattern10 = RGA2_CFA_APATTERN_B,
+                .sw_cfa_c2p_apattern11 = RGA2_CFA_APATTERN_B,
+            },
+        },
+        .dither_coe05 = 0xAB2800B,
+        .dither_coe6b = 0x0,
+        .name = "2x6_GBBRRGRRGGBB"
+    },
+};
 
 static IM_STATUS rga_support_info_merge_table(rga_info_table_entry *dst_table, rga_info_table_entry *merge_table) {
     if (dst_table == NULL || merge_table == NULL) {
@@ -98,6 +426,15 @@ static IM_STATUS rga_support_info_merge_table(rga_info_table_entry *dst_table, r
     dst_table->performance          = MAX(dst_table->performance, merge_table->performance);
     dst_table->scale_ver_bicubic_limit = MAX(dst_table->scale_ver_bicubic_limit,
                                              merge_table->scale_ver_bicubic_limit);
+    /*
+     *   Currently, this only applies to full_csc. In the future,
+     * plan to perform validation on a per-core basis, rather than merging
+     * them into a single table.
+     */
+    if (dst_table->pixel_depth > 0)
+        dst_table->pixel_depth = MIN(dst_table->pixel_depth, merge_table->pixel_depth);
+    else
+        dst_table->pixel_depth = merge_table->pixel_depth;
 
     return IM_STATUS_SUCCESS;
 }
@@ -397,12 +734,18 @@ static IM_STATUS rga_yuv_legality_check(const char *name, rga_buffer_t info, im_
     return IM_STATUS_SUCCESS;
 }
 
-bool rga_is_buffer_valid(rga_buffer_t buf) {
-    return (buf.phy_addr != NULL || buf.vir_addr != NULL || buf.fd > 0 || buf.handle > 0);
+bool rga_is_buffer_valid(const rga_buffer_t *buf) {
+    if (buf == NULL)
+        return false;
+
+    return (buf->phy_addr != NULL || buf->vir_addr != NULL || buf->fd > 0 || buf->handle > 0);
 }
 
-bool rga_is_rect_valid(im_rect rect) {
-    return (rect.x > 0 || rect.y > 0 || (rect.width > 0 && rect.height > 0));
+bool rga_is_rect_valid(const im_rect *rect) {
+    if (rect == NULL)
+        return false;
+
+    return (rect->x > 0 || rect->y > 0 || (rect->width > 0 && rect->height > 0));
 }
 
 void empty_structure(rga_buffer_t *src, rga_buffer_t *dst, rga_buffer_t *pat,
@@ -444,6 +787,144 @@ IM_STATUS static rga_set_buffer_info(const char *name, rga_buffer_t image, rga_i
                 name, (unsigned long)image.phy_addr, image.fd, (unsigned long)image.vir_addr, image.handle);
         return IM_STATUS_INVALID_PARAM;
     }
+
+    return IM_STATUS_SUCCESS;
+}
+
+static int rga_get_default_csc_mode(int format)
+{
+    if  (is_rgb_format(format)) {
+        return IM_RGB_FULL_RANGE;
+    } else if (is_yuv_format(format)) {
+        return IM_YUV_BT601_LIMIT_RANGE;
+    }
+
+    return 0;
+}
+
+static IM_STATUS rga_convert_legacy_src_csc_mode(uint32_t legacy_mode, rga_buffer_t *src) {
+    if (is_yuv_format(src->format)) {
+        switch (legacy_mode & IM_YUV_TO_RGB_MASK) {
+            case IM_YUV_TO_RGB_BT601_LIMIT:
+                src->color_space_mode = IM_YUV_BT601_LIMIT_RANGE;
+                break;
+            case IM_YUV_TO_RGB_BT601_FULL:
+                src->color_space_mode = IM_YUV_BT601_FULL_RANGE;
+                break;
+            case IM_YUV_TO_RGB_BT709_LIMIT:
+                src->color_space_mode = IM_YUV_BT709_LIMIT_RANGE;
+                break;
+            default:
+                src->color_space_mode = rga_get_default_csc_mode(src->format);
+                break;
+        }
+    } else if (legacy_mode & IM_YUV_TO_RGB_MASK) {
+        IM_LOGW("src [0x%x(%s)] not YUV does not need for color_sapce_mode YUV_TO_RGB.",
+                src->format, translate_format_str(src->format));
+        return IM_STATUS_ILLEGAL_PARAM;
+    }
+
+    return IM_STATUS_SUCCESS;
+}
+
+static IM_STATUS rga_convert_legacy_dst_csc_mode(uint32_t legacy_mode, rga_buffer_t *dst) {
+    if (is_yuv_format(dst->format)) {
+        switch (legacy_mode & IM_RGB_TO_YUV_MASK) {
+            case IM_RGB_TO_YUV_BT601_LIMIT:
+                dst->color_space_mode = IM_YUV_BT601_LIMIT_RANGE;
+                break;
+            case IM_RGB_TO_YUV_BT601_FULL:
+                dst->color_space_mode = IM_YUV_BT601_FULL_RANGE;
+                break;
+            case IM_RGB_TO_YUV_BT709_LIMIT:
+                dst->color_space_mode = IM_YUV_BT709_LIMIT_RANGE;
+                break;
+            default:
+                dst->color_space_mode = rga_get_default_csc_mode(dst->format);
+                break;
+        }
+    } else if (legacy_mode & IM_RGB_TO_YUV_MASK) {
+        IM_LOGW("dst [0x%x(%s)] not YUV does not need for color_sapce_mode RGB_TO_YUV.",
+                dst->format, translate_format_str(dst->format));
+        return IM_STATUS_ILLEGAL_PARAM;
+    }
+
+    return IM_STATUS_SUCCESS;
+}
+
+static IM_STATUS rga_image_prepare(const char *name, rga_buffer_t *img, im_rect *rect) {
+    int format;
+
+    rga_apply_rect(img, rect);
+    format = convert_to_rga_format(img->format);
+    if (format == RK_FORMAT_UNKNOWN) {
+        IM_LOGW("%s invaild format [0x%x]!\n", name, img->format);
+        return IM_STATUS_NOT_SUPPORTED;
+    }
+    img->format = format;
+
+    if (img->color_space_mode == IM_COLOR_SPACE_DEFAULT)
+        img->color_space_mode = rga_get_default_csc_mode(img->format);
+
+    if (img->rd_mode == 0)
+        img->rd_mode = IM_RASTER_MODE;
+
+    return IM_STATUS_SUCCESS;
+}
+
+static IM_STATUS rga_task_prepare(uint32_t *out_buffer_mask,
+                                  rga_buffer_t *src, rga_buffer_t *dst, rga_buffer_t *pat,
+                                  im_rect *srect, im_rect *drect, im_rect *prect, uint64_t usage) {
+    IM_STATUS ret;
+    int legacy_csc_mode;
+    uint32_t buffer_mask;
+
+    legacy_csc_mode = dst->color_space_mode & IM_LEGACY_CSC_MASK;
+    if (legacy_csc_mode > 0)
+        dst->color_space_mode = IM_COLOR_SPACE_DEFAULT;
+
+    if (usage & IM_COLOR_FILL) {
+        buffer_mask = RGA_TASK_BUFFER_DST_EN;
+    } else if (usage & IM_UPDATE_LUT) {
+        buffer_mask = RGA_TASK_BUFFER_SRC_EN;
+    } else if (rga_is_buffer_valid(pat) &&
+               ((usage & IM_COLOR_PALETTE) || (usage & IM_ALPHA_BLEND_MASK) || (usage & IM_CFA))) {
+        buffer_mask = RGA_TASK_BUFFER_SRC_EN | RGA_TASK_BUFFER_SRC1_EN | RGA_TASK_BUFFER_DST_EN;
+    } else {
+        buffer_mask = RGA_TASK_BUFFER_SRC_EN | RGA_TASK_BUFFER_DST_EN;
+    }
+
+    if (buffer_mask & RGA_TASK_BUFFER_SRC_EN) {
+        ret = rga_image_prepare("src", src, srect);
+        if (ret != IM_STATUS_SUCCESS)
+            return ret;
+
+        if (legacy_csc_mode) {
+            ret = rga_convert_legacy_src_csc_mode(legacy_csc_mode, src);
+            if (ret != IM_STATUS_SUCCESS)
+                return ret;
+        }
+    }
+
+    if (buffer_mask & RGA_TASK_BUFFER_SRC1_EN) {
+        ret = rga_image_prepare("pat", pat, prect);
+        if (ret != IM_STATUS_SUCCESS)
+            return ret;
+    }
+
+    if (buffer_mask & RGA_TASK_BUFFER_DST_EN) {
+        ret = rga_image_prepare("dst", dst, drect);
+        if (ret != IM_STATUS_SUCCESS)
+            return ret;
+        if (legacy_csc_mode) {
+            ret = rga_convert_legacy_dst_csc_mode(legacy_csc_mode, dst);
+            if (ret != IM_STATUS_SUCCESS)
+                return ret;
+        }
+    }
+
+    if (out_buffer_mask != NULL)
+        *out_buffer_mask = buffer_mask;
 
     return IM_STATUS_SUCCESS;
 }
@@ -508,7 +989,7 @@ IM_STATUS rga_get_info(struct rga_hw_versions_t *version, rga_info_table_entry *
                                                   IM_RGA_SUPPORT_FORMAT_Y4;
                     merge_table.feature |= IM_RGA_SUPPORT_FEATURE_QUANTIZE |
                                             IM_RGA_SUPPORT_FEATURE_SRC1_R2Y_CSC |
-                                            IM_RGA_SUPPORT_FEATURE_DST_FULL_CSC;
+                                            IM_RGA_SUPPORT_FEATURE_DST_FULL_CSC_V1;
                     break;
                 default :
                     goto TRY_TO_COMPATIBLE;
@@ -528,7 +1009,7 @@ IM_STATUS rga_get_info(struct rga_hw_versions_t *version, rga_info_table_entry *
                                                  IM_RGA_SUPPORT_FORMAT_Y4;
                     merge_table.feature |= IM_RGA_SUPPORT_FEATURE_QUANTIZE |
                                            IM_RGA_SUPPORT_FEATURE_SRC1_R2Y_CSC |
-                                           IM_RGA_SUPPORT_FEATURE_DST_FULL_CSC |
+                                           IM_RGA_SUPPORT_FEATURE_DST_FULL_CSC_V2 |
                                            IM_RGA_SUPPORT_FEATURE_MOSAIC |
                                            IM_RGA_SUPPORT_FEATURE_OSD |
                                            IM_RGA_SUPPORT_FEATURE_PRE_INTR;
@@ -551,7 +1032,7 @@ IM_STATUS rga_get_info(struct rga_hw_versions_t *version, rga_info_table_entry *
                                                  IM_RGA_SUPPORT_FORMAT_Y4;
                     merge_table.feature |= IM_RGA_SUPPORT_FEATURE_QUANTIZE |
                                            IM_RGA_SUPPORT_FEATURE_SRC1_R2Y_CSC |
-                                           IM_RGA_SUPPORT_FEATURE_DST_FULL_CSC |
+                                           IM_RGA_SUPPORT_FEATURE_DST_FULL_CSC_V2 |
                                            IM_RGA_SUPPORT_FEATURE_MOSAIC |
                                            IM_RGA_SUPPORT_FEATURE_OSD |
                                            IM_RGA_SUPPORT_FEATURE_PRE_INTR;
@@ -574,7 +1055,7 @@ IM_STATUS rga_get_info(struct rga_hw_versions_t *version, rga_info_table_entry *
                                                  IM_RGA_SUPPORT_FORMAT_Y4;
                     merge_table.feature |= IM_RGA_SUPPORT_FEATURE_QUANTIZE |
                                            IM_RGA_SUPPORT_FEATURE_SRC1_R2Y_CSC |
-                                           IM_RGA_SUPPORT_FEATURE_DST_FULL_CSC |
+                                           IM_RGA_SUPPORT_FEATURE_DST_FULL_CSC_V2 |
                                            IM_RGA_SUPPORT_FEATURE_MOSAIC |
                                            IM_RGA_SUPPORT_FEATURE_OSD |
                                            IM_RGA_SUPPORT_FEATURE_PRE_INTR;
@@ -599,7 +1080,7 @@ IM_STATUS rga_get_info(struct rga_hw_versions_t *version, rga_info_table_entry *
                                                 IM_RGA_SUPPORT_FORMAT_ALPHA_8_BIT;
                     merge_table.output_format |= IM_RGA_SUPPORT_FORMAT_YUV_400;
                     merge_table.feature |= IM_RGA_SUPPORT_FEATURE_SRC1_R2Y_CSC |
-                                           IM_RGA_SUPPORT_FEATURE_DST_FULL_CSC |
+                                           IM_RGA_SUPPORT_FEATURE_DST_FULL_CSC_V2 |
                                            IM_RGA_SUPPORT_FEATURE_GAUSS;
                     merge_table.feature &= ~IM_RGA_SUPPORT_FEATURE_ROP;
                     merge_table.scale_ver_bicubic_limit = 600;
@@ -677,6 +1158,28 @@ IM_STATUS rga_get_info(struct rga_hw_versions_t *version, rga_info_table_entry *
                     goto TRY_TO_COMPATIBLE;
             }
         } else if (version->version[i].major == 5 &&
+                   version->version[i].minor == 3) {
+            switch (version->version[i].revision) {
+                case 0x48733 :
+                    // RK3572
+                    rga_version = IM_RGA_HW_VERSION_RGA_2_PRO_INDEX;
+                    memcpy(&merge_table, &hw_info_table[rga_version], sizeof(merge_table));
+
+                    merge_table.input_format |= IM_RGA_SUPPORT_FORMAT_RGBA_16BIT;
+                    merge_table.output_format |= IM_RGA_SUPPORT_FORMAT_YUV_420_SEMI_PLANNER_10_BIT |
+                                                 IM_RGA_SUPPORT_FORMAT_YUV_422_SEMI_PLANNER_10_BIT |
+                                                 IM_RGA_SUPPORT_FORMAT_RGBA_1010102 |
+                                                 IM_RGA_SUPPORT_FORMAT_YUV_444_PACED_10_BIT |
+                                                 IM_RGA_SUPPORT_FORMAT_Y1;
+                    merge_table.feature |= IM_RGA_SUPPORT_FEATURE_SECURE | IM_RGA_SUPPORT_FEATURE_CFA;
+                    merge_table.feature &= ~(IM_RGA_SUPPORT_FEATURE_QUANTIZE | IM_RGA_SUPPORT_FEATURE_ROP);
+                    merge_table.pixel_depth = 10;
+                    break;
+                default :
+                    goto TRY_TO_COMPATIBLE;
+            }
+
+        } else if (version->version[i].major == 5 &&
                    version->version[i].minor == 2) {
             switch (version->version[i].revision) {
                 case 0x48482 :
@@ -691,6 +1194,35 @@ IM_STATUS rga_get_info(struct rga_hw_versions_t *version, rga_info_table_entry *
                                                  IM_RGA_SUPPORT_FORMAT_YUV_444_PACED_10_BIT;
                     merge_table.feature |= IM_RGA_SUPPORT_FEATURE_SECURE;
                     merge_table.feature &= ~(IM_RGA_SUPPORT_FEATURE_QUANTIZE | IM_RGA_SUPPORT_FEATURE_ROP);
+                    merge_table.pixel_depth = 10;
+                    break;
+                default :
+                    goto TRY_TO_COMPATIBLE;
+            }
+        } else if (version->version[i].major == 0x4 &&
+                   version->version[i].minor == 0x3) {
+            switch (version->version[i].revision) {
+                case 0x55527 :
+                    // RK1860
+                    rga_version = IM_RGA_HW_VERSION_RGA_2_PRO_INDEX;
+                    memcpy(&merge_table, &hw_info_table[rga_version], sizeof(merge_table));
+
+                    merge_table.input_format |= IM_RGA_SUPPORT_FORMAT_RGBA_16BIT;
+                    merge_table.output_format |= IM_RGA_SUPPORT_FORMAT_YUV_420_SEMI_PLANNER_10_BIT |
+                                                 IM_RGA_SUPPORT_FORMAT_YUV_422_SEMI_PLANNER_10_BIT |
+                                                 IM_RGA_SUPPORT_FORMAT_RGBA_1010102 |
+                                                 IM_RGA_SUPPORT_FORMAT_YUV_444_PACED_10_BIT;
+                    merge_table.feature |= IM_RGA_SUPPORT_FEATURE_SECURE;
+
+                    merge_table.output_format &= ~(IM_RGA_SUPPORT_FORMAT_Y4 | IM_RGA_SUPPORT_FORMAT_Y8);
+                    merge_table.feature &= ~(IM_RGA_SUPPORT_FEATURE_ROP |
+                                             IM_RGA_SUPPORT_FEATURE_QUANTIZE |
+                                             IM_RGA_SUPPORT_FEATURE_SRC1_R2Y_CSC |
+                                             IM_RGA_SUPPORT_FEATURE_MOSAIC |
+                                             IM_RGA_SUPPORT_FEATURE_OSD |
+                                             IM_RGA_SUPPORT_FEATURE_ALPHA_BIT_MAP);
+
+                    merge_table.pixel_depth = 10;
                     break;
                 default :
                     goto TRY_TO_COMPATIBLE;
@@ -1078,6 +1610,17 @@ IM_STATUS rga_check_format(const char *name, rga_buffer_t info, im_rect rect, in
         ret = rga_yuv_legality_check(name, info, rect);
         if (ret != IM_STATUS_SUCCESS)
             return ret;
+    } else if (format == RK_FORMAT_Y1) {
+        if (~format_usage & IM_RGA_SUPPORT_FORMAT_Y1) {
+            IM_LOGW("%s unsupported Y1 format, format = 0x%x(%s)\n%s",
+                    name, info.format, translate_format_str(info.format),
+                    querystring((strcmp("dst", name) == 0) ? RGA_OUTPUT_FORMAT : RGA_INPUT_FORMAT));
+            return IM_STATUS_NOT_SUPPORTED;
+        }
+
+        ret = rga_yuv_legality_check(name, info, rect);
+        if (ret != IM_STATUS_SUCCESS)
+            return ret;
     } else {
         IM_LOGW("%s unsupported this format, format = 0x%x(%s)\n%s",
                 name, info.format, translate_format_str(info.format),
@@ -1088,26 +1631,26 @@ IM_STATUS rga_check_format(const char *name, rga_buffer_t info, im_rect rect, in
     return IM_STATUS_NOERROR;
 }
 
-IM_STATUS rga_check_align(const char *name, rga_buffer_t info, int byte_stride, bool is_read) {
+IM_STATUS rga_check_align(const char *name, rga_buffer_t info, im_rect rect, int byte_stride, bool is_read) {
     int bpp = 0;
     int bit_stride, pixel_stride, align, gcd;
 
     /* data mode align */
     switch (info.rd_mode) {
-        case IM_FBC_MODE:
+        case IM_AFBC16x16_MODE:
             if (info.wstride % 16) {
-                IM_LOGE("%s FBC mode does not support width_stride[%d] is non-16 aligned\n",
-                        name, info.width);
+                IM_LOGE("%s AFBC16x16 mode does not support width_stride[%d] is non-16 aligned\n",
+                        name, info.wstride);
                 return IM_STATUS_NOT_SUPPORTED;
             }
 
             if (info.hstride % 16) {
-                IM_LOGE("%s FBC mode does not support height_stride[%d] is non-16 aligned\n",
-                        name, info.height);
+                IM_LOGE("%s AFBC16x16 mode does not support height_stride[%d] is non-16 aligned\n",
+                        name, info.hstride);
                 return IM_STATUS_NOT_SUPPORTED;
             }
             break;
-        case IM_TILE_MODE:
+        case IM_TILE8x8_MODE:
             if (info.width % 8) {
                 IM_LOGE("%s TILE8*8 mode does not support width[%d] is non-8 aligned\n",
                         name, info.width);
@@ -1134,6 +1677,33 @@ IM_STATUS rga_check_align(const char *name, rga_buffer_t info, int byte_stride, 
                 }
             }
             break;
+        case IM_AFBC32x8_MODE:
+            if (info.wstride % 32) {
+                IM_LOGE("%s AFBC32x8 mode does not support width_stride[%d] is non-32 aligned\n",
+                        name, info.wstride);
+                return IM_STATUS_NOT_SUPPORTED;
+            }
+
+            if (info.hstride % 8) {
+                IM_LOGE("%s AFBC32x8 mode does not support height_stride[%d] is non-8 aligned\n",
+                        name, info.hstride);
+                return IM_STATUS_NOT_SUPPORTED;
+            }
+
+            if (!is_read) {
+                if (rect.x % 32) {
+                    IM_LOGE("%s AFBC32x8 mode does not support output x_offset[%d] is non-32 aligned\n",
+                            name, rect.x);
+                    return IM_STATUS_NOT_SUPPORTED;
+                }
+
+                if (rect.y % 8) {
+                    IM_LOGE("%s AFBC32x8 mode does not support output y_offset[%d] is non-8 aligned\n",
+                            name, rect.y);
+                    return IM_STATUS_NOT_SUPPORTED;
+                }
+            }
+            break;
         default:
             break;
     }
@@ -1154,6 +1724,43 @@ IM_STATUS rga_check_align(const char *name, rga_buffer_t info, int byte_stride, 
     return IM_STATUS_NOERROR;
 }
 
+IM_STATUS rga_check_color_space(const char *name, int format, int color_space)
+{
+    switch (color_space & IM_FULL_CSC_MASK) {
+        case IM_RGB_FULL_RANGE:
+        case IM_RGB_LIMIT_RANGE:
+        case IM_RGB_BT2020_LIMIT_RANGE:
+        case IM_RGB_BT2020_FULL_RANGE:
+            if (!is_rgb_format(format)) {
+                IM_LOGW("%s color space mode [%s(%#x)] does not match format [%s(%#x)]!",
+                        name,
+                        string_color_space(color_space), color_space,
+                        translate_format_str(format), format);
+                return IM_STATUS_NOT_SUPPORTED;
+            }
+            break;
+        case IM_YUV_BT601_LIMIT_RANGE:
+        case IM_YUV_BT601_FULL_RANGE:
+        case IM_YUV_BT709_LIMIT_RANGE:
+        case IM_YUV_BT709_FULL_RANGE:
+        case IM_YUV_BT2020_LIMIT_RANGE:
+        case IM_YUV_BT2020_FULL_RANGE:
+            if (!is_yuv_format(format)) {
+                IM_LOGW("%s color space mode [%s(%#x)] does not match format [%s(%#x)]!",
+                        name,
+                        string_color_space(color_space), color_space,
+                        translate_format_str(format), format);
+                return IM_STATUS_NOT_SUPPORTED;
+            }
+            break;
+        default:
+            IM_LOGW("%s unsupported color space mode [%#x]!", name, color_space);
+            return IM_STATUS_NOT_SUPPORTED;
+    }
+
+    return IM_STATUS_NOERROR;
+}
+
 IM_STATUS rga_check_blend(rga_buffer_t src, rga_buffer_t pat, rga_buffer_t dst, int pat_enable, int mode_usage) {
     int src_fmt, pat_fmt, dst_fmt;
     bool src_isRGB, pat_isRGB, dst_isRGB;
@@ -1167,7 +1774,7 @@ IM_STATUS rga_check_blend(rga_buffer_t src, rga_buffer_t pat, rga_buffer_t dst, 
     dst_isRGB = is_rga_format(dst_fmt);
 
     /* bg format check */
-    if (rga_is_buffer_valid(pat)) {
+    if (rga_is_buffer_valid(&pat)) {
         if (!pat_isRGB) {
             IM_LOGW("Blend mode background layer unsupport non-RGB format, pat format = %#x(%s)",
                 pat_fmt, translate_format_str(pat_fmt));
@@ -1241,15 +1848,6 @@ IM_STATUS rga_check_feature(rga_buffer_t src, rga_buffer_t pat, rga_buffer_t dst
         return IM_STATUS_NOT_SUPPORTED;
     }
 
-    if ((src.color_space_mode & IM_FULL_CSC_MASK ||
-        dst.color_space_mode & IM_FULL_CSC_MASK ||
-        (pat_enable ? (pat.color_space_mode & IM_FULL_CSC_MASK) : 0)) &&
-        (~feature_usage & IM_RGA_SUPPORT_FEATURE_DST_FULL_CSC)) {
-        IM_LOGW("The platform does not support dst channel full color space convert(Y2Y/Y2R) featrue. \n%s",
-                querystring(RGA_FEATURE));
-        return IM_STATUS_NOT_SUPPORTED;
-    }
-
     if ((mode_usage & IM_MOSAIC) && (~feature_usage & IM_RGA_SUPPORT_FEATURE_MOSAIC)) {
         IM_LOGW("The platform does not support mosaic featrue. \n%s",
                 querystring(RGA_FEATURE));
@@ -1274,7 +1872,7 @@ IM_STATUS rga_check_feature(rga_buffer_t src, rga_buffer_t pat, rga_buffer_t dst
         return IM_STATUS_NOT_SUPPORTED;
     }
 
-    if ((mode_usage & IM_GAUSS) && (~feature_usage & IM_RGA_SUPPORT_FEATURE_GAUSS)) {
+    if ((mode_usage & CONVERT_32BIT_TO_64BIT(IM_GAUSS)) && (~feature_usage & IM_RGA_SUPPORT_FEATURE_GAUSS)) {
         IM_LOGW("The platform does not support gauss featrue.\n%s",
                 querystring(RGA_FEATURE));
         return IM_STATUS_NOT_SUPPORTED;
@@ -1283,8 +1881,64 @@ IM_STATUS rga_check_feature(rga_buffer_t src, rga_buffer_t pat, rga_buffer_t dst
     return IM_STATUS_NOERROR;
 }
 
+static IM_STATUS rga_check_cfa_limit(const rga_buffer_t *src, const rga_buffer_t *dst,
+                                     const im_cfa_t *cfa) {
+    float bpp;
+    const struct rga_cfa_c2p_info *c2p_info;
+
+    if (src == NULL || dst == NULL || cfa == NULL)
+        return IM_STATUS_ILLEGAL_PARAM;
+
+    if ((src->width % 4) != 0) {
+        IM_LOGE("RKCFA does not support src width[%d] is non-4 aligned\n", src->width);
+        return IM_STATUS_NOT_SUPPORTED;
+    }
+
+    if ((dst->width % 4) != 0) {
+        IM_LOGE("RKCFA does not support dst width[%d] is non-4 aligned\n", dst->width);
+        return IM_STATUS_NOT_SUPPORTED;
+    }
+
+    if (src->width != dst->width || src->height != dst->height) {
+        IM_LOGW("RKCFA does not support scale, src[w,h] = [%d, %d], dst[w,h] = [%d, %d]",
+                src->width, src->height, dst->width, dst->height);
+        return IM_STATUS_NOT_SUPPORTED;
+    }
+
+    bpp = get_bpp_from_format(src->format);
+    if (bpp == 0) {
+        IM_LOGW("RKCFA does not support src format[%s]", translate_format_str(src->format));
+        return IM_STATUS_NOT_SUPPORTED;
+    }
+
+    if ((int)(src->wstride * bpp) % 16 != 0) {
+        IM_LOGW("RKCFA does not support src width_stride[%d] format[%s] is non-%d aligned",
+            src->wstride, translate_format_str(src->format), (int)(16 / bpp));
+        return IM_STATUS_NOT_SUPPORTED;
+    }
+
+    bpp = get_bpp_from_format(dst->format);
+    if (bpp == 0) {
+        IM_LOGW("RKCFA does not support dst format[%s]", translate_format_str(dst->format));
+        return IM_STATUS_NOT_SUPPORTED;
+    }
+
+    if ((int)(dst->wstride * bpp) % 16 != 0) {
+        IM_LOGW("RKCFA does not support dst width_stride[%d] format[%s] is non-%d aligned",
+            dst->wstride, translate_format_str(dst->format), (int)(16 / bpp));
+        return IM_STATUS_NOT_SUPPORTED;
+    }
+
+    if (dst->format == RK_FORMAT_Y1 && cfa->type != IM_CFA_TYPE_A2) {
+        IM_LOGW("RKCFA only support output Y1 with 'IM_CFA_TYPE_A2'., cfa_type = %#x", cfa->type);
+        return IM_STATUS_NOT_SUPPORTED;
+    }
+
+    return IM_STATUS_NOERROR;
+}
+
 IM_STATUS rga_check(const rga_buffer_t src, const rga_buffer_t dst, const rga_buffer_t pat,
-                    const im_rect src_rect, const im_rect dst_rect, const im_rect pat_rect, int mode_usage) {
+                    const im_rect src_rect, const im_rect dst_rect, const im_rect pat_rect, uint64_t mode_usage) {
     bool pat_enable = 0;
     IM_STATUS ret = IM_STATUS_NOERROR;
     rga_session_t *session;
@@ -1297,7 +1951,7 @@ IM_STATUS rga_check(const rga_buffer_t src, const rga_buffer_t dst, const rga_bu
     rga_info = &session->hardware_info;
 
     if (mode_usage & IM_ALPHA_BLEND_MASK) {
-        if (rga_is_buffer_valid(pat))
+        if (rga_is_buffer_valid(&pat))
             pat_enable = 1;
     }
 
@@ -1314,7 +1968,10 @@ IM_STATUS rga_check(const rga_buffer_t src, const rga_buffer_t dst, const rga_bu
         ret = rga_check_format("src", src, src_rect, rga_info->input_format, mode_usage);
         if (ret != IM_STATUS_NOERROR)
             return ret;
-        ret = rga_check_align("src", src, rga_info->byte_stride, true);
+        ret = rga_check_align("src", src, src_rect, rga_info->byte_stride, true);
+        if (ret != IM_STATUS_NOERROR)
+            return ret;
+        ret = rga_check_color_space("src", src.format, src.color_space_mode);
         if (ret != IM_STATUS_NOERROR)
             return ret;
     }
@@ -1332,21 +1989,30 @@ IM_STATUS rga_check(const rga_buffer_t src, const rga_buffer_t dst, const rga_bu
         ret = rga_check_format("pat", pat, pat_rect, rga_info->input_format, mode_usage);
         if (ret != IM_STATUS_NOERROR)
             return ret;
-        ret = rga_check_align("pat", pat, rga_info->byte_stride, true);
+        ret = rga_check_align("pat", pat, pat_rect, rga_info->byte_stride, true);
+        if (ret != IM_STATUS_NOERROR)
+            return ret;
+        ret = rga_check_color_space("pat", pat.format, pat.color_space_mode);
         if (ret != IM_STATUS_NOERROR)
             return ret;
     }
-    ret = rga_check_info("dst", dst, dst_rect, rga_info->output_resolution);
-    if (ret != IM_STATUS_NOERROR)
-        return ret;
-    ret = rga_check_format("dst", dst, dst_rect, rga_info->output_format, mode_usage);
-    if (ret != IM_STATUS_NOERROR)
-        return ret;
-    ret = rga_check_align("dst", dst, rga_info->byte_stride, false);
-    if (ret != IM_STATUS_NOERROR)
-        return ret;
 
-    if ((~mode_usage & IM_COLOR_FILL)) {
+    if (~mode_usage & IM_UPDATE_LUT) {
+        ret = rga_check_info("dst", dst, dst_rect, rga_info->output_resolution);
+        if (ret != IM_STATUS_NOERROR)
+            return ret;
+        ret = rga_check_format("dst", dst, dst_rect, rga_info->output_format, mode_usage);
+        if (ret != IM_STATUS_NOERROR)
+            return ret;
+        ret = rga_check_align("dst", dst, dst_rect, rga_info->byte_stride, false);
+        if (ret != IM_STATUS_NOERROR)
+            return ret;
+        ret = rga_check_color_space("dst", dst.format, dst.color_space_mode);
+        if (ret != IM_STATUS_NOERROR)
+            return ret;
+    }
+
+    if ((~mode_usage & (IM_COLOR_FILL & IM_UPDATE_LUT))) {
         ret = rga_check_limit(src, dst, rga_info->scale_limit, mode_usage);
         if (ret != IM_STATUS_NOERROR)
             return ret;
@@ -1367,40 +2033,12 @@ IM_STATUS rga_check(const rga_buffer_t src, const rga_buffer_t dst, const rga_bu
 
 IM_STATUS rga_check_external(rga_buffer_t src, rga_buffer_t dst, rga_buffer_t pat,
                              im_rect src_rect, im_rect dst_rect, im_rect pat_rect,
-                             int mode_usage) {
+                             uint64_t mode_usage) {
     int ret;
-    int format;
 
-    if (mode_usage & IM_CROP) {
-        dst_rect.width = src_rect.width;
-        dst_rect.height = src_rect.height;
-    }
-
-    rga_apply_rect(&src, &src_rect);
-    format = convert_to_rga_format(src.format);
-    if (format == RK_FORMAT_UNKNOWN) {
-        IM_LOGW("Invaild src format [0x%x]!\n", src.format);
-        return IM_STATUS_NOT_SUPPORTED;
-    }
-    src.format = format;
-
-    rga_apply_rect(&dst, &dst_rect);
-    format = convert_to_rga_format(dst.format);
-    if (format == RK_FORMAT_UNKNOWN) {
-        IM_LOGW("Invaild dst format [0x%x]!\n", dst.format);
-        return IM_STATUS_NOT_SUPPORTED;
-    }
-    dst.format = format;
-
-    if (rga_is_buffer_valid(pat)) {
-        rga_apply_rect(&pat, &pat_rect);
-        format = convert_to_rga_format(pat.format);
-        if (format == RK_FORMAT_UNKNOWN) {
-            IM_LOGW("Invaild pat format [0x%x]!\n", pat.format);
-            return IM_STATUS_NOT_SUPPORTED;
-        }
-        pat.format = format;
-    }
+    ret = rga_task_prepare(NULL, &src, &dst, &pat, &src_rect, &dst_rect, &pat_rect, mode_usage);
+    if (ret != IM_STATUS_SUCCESS)
+        return (IM_STATUS)ret;
 
     return rga_check(src, dst, pat, src_rect, dst_rect, pat_rect, mode_usage);
 }
@@ -1541,6 +2179,7 @@ IM_STATUS rga_get_opt(im_opt_t *opt, void *ptr) {
 int generate_blit_req(struct rga_req *ioc_req, rga_info_t *src, rga_info_t *dst, rga_info_t *src1);
 int generate_fill_req(struct rga_req *ioc_req, rga_info_t *dst);
 int generate_color_palette_req(struct rga_req *ioc_req, rga_info_t *src, rga_info_t *dst, rga_info_t *lut);
+int generate_update_lut_req(struct rga_req *ioc_req, rga_info_t *lut);
 
 void generate_gaussian_kernel(double sigma_x, double sigma_y, im_size_t ksize, double *kernel) {
     int i, j;
@@ -1611,7 +2250,7 @@ static IM_STATUS rga_generate_gauss_coe(im_gauss_t *gauss, struct rga_gauss_conf
     if (gauss->sigma_y <= 0)
         gauss->sigma_y = gauss->sigma_x;
 
-    /* generate guassian kernel */
+    /* generate gaussian kernel */
     if (gauss->matrix == NULL) {
         kernel = (double *)malloc(gauss->ksize.width * gauss->ksize.height * sizeof(double));
 
@@ -1635,23 +2274,22 @@ static IM_STATUS rga_generate_gauss_coe(im_gauss_t *gauss, struct rga_gauss_conf
     return IM_STATUS_SUCCESS;
 }
 
-static int rga_get_default_csc_mode(int format)
-{
-    if  (is_rgb_format(format)) {
-        return IM_RGB_FULL;
-    } else if (is_yuv_format(format)) {
-        return IM_YUV_BT601_LIMIT_RANGE;
-    }
-
-    return 0;
-}
-
+/*
+ * Return:
+ *   0              - input and output color spaces are identical, no conversion needed
+ *   constant CSC   - a matching preset CSC mode is found
+ *                    (e.g. IM_RGB_TO_YUV_BT601_LIMIT, IM_YUV_TO_RGB_BT709_LIMIT)
+ *   full_csc_mask  - no matching preset; full_csc matrix must be used instead
+ */
 static int rga_get_csc_mode(rga_info_table_entry *entry, int in, int out)
 {
     int mode = 0;
 
+    if (in == out)
+        return 0;
+
     switch (in) {
-        case IM_RGB_FULL:
+        case IM_RGB_FULL_RANGE:
             switch (out) {
                 case IM_YUV_BT601_LIMIT_RANGE:
                     mode = IM_RGB_TO_YUV_BT601_LIMIT;
@@ -1660,144 +2298,356 @@ static int rga_get_csc_mode(rga_info_table_entry *entry, int in, int out)
                     mode = IM_RGB_TO_YUV_BT601_FULL;
                     break;
                 case IM_YUV_BT709_LIMIT_RANGE:
-                    if (entry->feature & IM_RGA_SUPPORT_FEATURE_DST_FULL_CSC)
-                        mode = rgb2yuv_709_limit;
-                    else
-                        mode = IM_RGB_TO_YUV_BT709_LIMIT;
-
+                    mode = IM_RGB_TO_YUV_BT709_LIMIT;
                     break;
-                case IM_YUV_BT709_FULL_RANGE:
-                    mode = rgb2yuv_709_full;
-                    break;
-                case IM_RGB_FULL:
-                    break;
-                case IM_RGB_CLIP:
                 default:
-                    IM_LOGW("Unsupported full CSC mode! src %s(0x%x), dst %s(0x%x)",
-                            string_color_space(in), in,
-                            string_color_space(out), out);
-                    return IM_STATUS_NOT_SUPPORTED;
+                    break;
             }
 
             break;
 
         case IM_YUV_BT601_LIMIT_RANGE:
             switch (out) {
-                case IM_RGB_FULL:
+                case IM_RGB_FULL_RANGE:
                     mode = IM_YUV_TO_RGB_BT601_LIMIT;
                     break;
-                case IM_YUV_BT601_FULL_RANGE:
-                    mode = yuv2yuv_601_limit_2_601_full;
-                    break;
-                case IM_YUV_BT709_LIMIT_RANGE:
-                    mode = yuv2yuv_601_limit_2_709_limit;
-                    break;
-                case IM_YUV_BT709_FULL_RANGE:
-                    mode = yuv2yuv_601_limit_2_709_full;
-                    break;
-                case IM_YUV_BT601_LIMIT_RANGE:
-                    break;
-                case IM_RGB_CLIP:
                 default:
-                    IM_LOGW("Unsupported full CSC mode! src %s(0x%x), dst %s(0x%x)",
-                            string_color_space(in), in,
-                            string_color_space(out), out);
-                    return IM_STATUS_NOT_SUPPORTED;
+                    break;
             }
             break;
 
         case IM_YUV_BT601_FULL_RANGE:
             switch (out) {
-                case IM_RGB_FULL:
+                case IM_RGB_FULL_RANGE:
                     mode = IM_YUV_TO_RGB_BT601_FULL;
                     break;
-                case IM_YUV_BT601_LIMIT_RANGE:
-                    mode = yuv2yuv_601_full_2_601_limit;
-                    break;
-                case IM_YUV_BT709_LIMIT_RANGE:
-                    mode = yuv2yuv_601_full_2_709_limit;
-                    break;
-                case IM_YUV_BT709_FULL_RANGE:
-                    mode = yuv2yuv_601_full_2_709_full;
-                    break;
-                case IM_YUV_BT601_FULL_RANGE:
-                    break;
-                case IM_RGB_CLIP:
                 default:
-                    IM_LOGW("Unsupported full CSC mode! src %s(0x%x), dst %s(0x%x)",
-                            string_color_space(in), in,
-                            string_color_space(out), out);
-                    return IM_STATUS_NOT_SUPPORTED;
+                    break;
             }
             break;
 
         case IM_YUV_BT709_LIMIT_RANGE:
             switch (out) {
-                case IM_RGB_FULL:
+                case IM_RGB_FULL_RANGE:
                     mode = IM_YUV_TO_RGB_BT709_LIMIT;
                     break;
-                case IM_YUV_BT601_LIMIT_RANGE:
-                    mode = yuv2yuv_709_limit_2_601_limit;
-                    break;
-                case IM_YUV_BT601_FULL_RANGE:
-                    mode = yuv2yuv_709_limit_2_601_full;
-                    break;
-                case IM_YUV_BT709_FULL_RANGE:
-                    mode = yuv2yuv_709_limit_2_709_full;
-                    break;
-                case IM_YUV_BT709_LIMIT_RANGE:
-                    break;
-                case IM_RGB_CLIP:
                 default:
-                    IM_LOGW("Unsupported full CSC mode! src %s(0x%x), dst %s(0x%x)",
-                            string_color_space(in), in,
-                            string_color_space(out), out);
-                    return IM_STATUS_NOT_SUPPORTED;
+                    break;
             }
             break;
 
-        case IM_YUV_BT709_FULL_RANGE:
-            switch (out) {
-                case IM_RGB_FULL:
-                    mode = yuv2rgb_709_full;
-                    break;
-                case IM_YUV_BT601_LIMIT_RANGE:
-                    mode = yuv2yuv_709_full_2_601_limit;
-                    break;
-                case IM_YUV_BT601_FULL_RANGE:
-                    mode = yuv2yuv_709_full_2_601_full;
-                    break;
-                case IM_YUV_BT709_LIMIT_RANGE:
-                    mode = yuv2yuv_709_full_2_709_limit;
-                    break;
-                case IM_YUV_BT709_FULL_RANGE:
-                    break;
-                case IM_RGB_CLIP:
-                default:
-                    IM_LOGW("Unsupported full CSC mode! src %s(0x%x), dst %s(0x%x)",
-                            string_color_space(in), in,
-                            string_color_space(out), out);
-                    return IM_STATUS_NOT_SUPPORTED;
-            }
-            break;
-
-        case IM_RGB_CLIP:
         default:
-            IM_LOGW("Unsupported full CSC mode! src %s(0x%x), dst %s(0x%x)",
-                    string_color_space(in), in,
-                    string_color_space(out), out);
-            return IM_STATUS_NOT_SUPPORTED;
+            break;
     }
 
-    return mode;
+    if (mode > 0)
+        return mode;
+    else
+        return full_csc_mask;
+}
+
+static const struct rga_cfa_c2p_info *rga_cfa_get_c2p_info(uint32_t pattern) {
+    for (int i = 0; i < sizeof(g_pattern_table) / sizeof((g_pattern_table)[0]); i++) {
+        if (g_pattern_table[i].pattern == pattern)
+            return (struct rga_cfa_c2p_info *)&g_pattern_table[i];
+    }
+
+    return NULL;
+}
+
+static uint32_t rga_cfa_get_pattern_mode(uint32_t pattern) {
+    switch (pattern) {
+        case IM_CFA_PATTERN_GRAY:
+            return RGA2_CFA_PATTERN_GRAY_PANEL;
+        case IM_CFA_PATTERN_3x3_RGBGBRBRG:
+        case IM_CFA_PATTERN_3x3_GBRBRGRGB:
+        case IM_CFA_PATTERN_3x3_RBGGRBBGR:
+        case IM_CFA_PATTERN_3x3_BRGRGBGBR:
+        case IM_CFA_PATTERN_3x3_BGRRBGGRB:
+        case IM_CFA_PATTERN_3x3_GRBBGRRBG:
+        case IM_CFA_PATTERN_2x2_BWGR:
+        case IM_CFA_PATTERN_2x2_RGWB:
+        case IM_CFA_PATTERN_2x6_GBBRRGRRGGBB:
+            return RGA2_CFA_PATTERN_COLOR_PANEL;
+        default:
+            return RGA2_CFA_PATTERN_GRAY_PANEL;
+    }
+}
+
+static enum RGA2_CFA_MODE rga_cfa_get_mode(uint32_t type) {
+    switch (type) {
+        case IM_CFA_TYPE_REGAL:
+            return RGA2_CFA_MODE_REGAL;
+        case IM_CFA_TYPE_A2:
+            return RGA2_CFA_MODE_A2;
+        case IM_CFA_TYPE_DEFAULT:
+        default:
+            return RGA2_CFA_MODE_NORMAL;
+    }
+}
+
+static int rga_generate_cfa_config(struct rga_req *req, rga_buffer_t *src, rga_buffer_t *dst, im_cfa_t *cfa) {
+    union rga2_cfa_ctrl0 ctrl0;
+    union rga2_cfa_ctrl1 ctrl1;
+    union rga2_cfa_edcoef05 dither_coe_05;
+    union rga2_cfa_edcoef6b dither_coe_6b;
+    union rga2_cfa_apattern a2_pattern;
+
+    const struct rga_cfa_c2p_info *c2p_info;
+
+    if (cfa == NULL) {
+        IM_LOGW("cfa is null!");
+        return IM_STATUS_FAILED;
+    }
+
+    memset(&ctrl0, 0, sizeof(ctrl0));
+    memset(&ctrl1, 0, sizeof(ctrl1));
+    memset(&dither_coe_05, 0, sizeof(dither_coe_05));
+    memset(&dither_coe_6b, 0, sizeof(dither_coe_6b));
+    memset(&a2_pattern, 0, sizeof(a2_pattern));
+
+    c2p_info = rga_cfa_get_c2p_info(cfa->pattern);
+    if (c2p_info == NULL) {
+        IM_LOGW("Unsupported cfa pattern[%#x]!", cfa->pattern);
+        return IM_STATUS_NOT_SUPPORTED;
+    }
+
+    a2_pattern.value = c2p_info->apattern.value;
+    dither_coe_05.value = c2p_info->dither_coe05;
+    dither_coe_6b.value = c2p_info->dither_coe6b;
+
+    /* pre-process */
+    ctrl0.bits.sw_cfa_bcsh_lut_en = cfa->bcsh_en ? true : false;
+    ctrl0.bits.sw_cfa_midflt_en = (cfa->filter & IM_CFA_FILTER_MEDIAN) ? true : false;
+    ctrl0.bits.sw_cfa_highpass_en = (cfa->filter & IM_CFA_FILTER_HIGH_PASS) ? true : false;
+    ctrl0.bits.sw_cfa_panel_mode = c2p_info->panel_mode;
+    ctrl0.bits.sw_cfa_c2p_id = c2p_info->c2p_id;
+    if (is_rgb_format(src->format)) {
+        switch (src->color_space_mode) {
+            case IM_RGB_FULL_RANGE:
+                ctrl0.bits.sw_cfa_r2y_clip = false;
+                break;
+            case IM_RGB_LIMIT_RANGE:
+                ctrl0.bits.sw_cfa_r2y_clip = true;
+                break;
+            default:
+                ctrl0.bits.sw_cfa_r2y_clip = false;
+                break;
+        }
+
+        switch (dst->color_space_mode) {
+            case IM_YUV_BT601_LIMIT_RANGE:
+                ctrl0.bits.sw_cfa_r2y_mode = RGA2_CFA_R2Y_MODE_BT601_LIMIT_RANGE;
+                break;
+            case IM_YUV_BT601_FULL_RANGE:
+                ctrl0.bits.sw_cfa_r2y_mode = RGA2_CFA_R2Y_MODE_BT601_FULL_RANGE;
+                break;
+            case IM_YUV_BT709_LIMIT_RANGE:
+                ctrl0.bits.sw_cfa_r2y_mode = RGA2_CFA_R2Y_MODE_BT709_LIMIT_RANGE;
+                break;
+            default:
+                ctrl0.bits.sw_cfa_r2y_mode = RGA2_CFA_R2Y_MODE_BT601_LIMIT_RANGE;
+                break;
+        }
+    } else {
+        // unused
+        ctrl0.bits.sw_cfa_r2y_mode = 0;
+        ctrl0.bits.sw_cfa_r2y_clip = 0;
+    }
+
+    ctrl0.bits.sw_cfa_sat_gain = (int8_t)(64 - MIN(cfa->saturation_gain, 128)); // [-64, 64]
+
+    /* post-process */
+    ctrl1.bits.sw_cfa_dither_en = (cfa->dither & IM_CFA_DITHER_FLAG_ENABLE) ? 1 : 0;
+    ctrl1.bits.sw_cfa_modulate_lps_en = (cfa->a2_modulate & IM_CFA_A2_MODULATE_LPS) ? true : false;
+    ctrl1.bits.sw_cfa_modulate_hps_en = (cfa->a2_modulate & IM_CFA_A2_MODULATE_HPS) ? true : false;
+    ctrl1.bits.sw_cfa_modulate_err_en = (cfa->a2_modulate & IM_CFA_A2_MODULATE_ERR) ? true : false;
+    ctrl1.bits.sw_cfa_cfa_mode = rga_cfa_get_mode(cfa->type);
+    ctrl1.bits.sw_cfa_clr_low4bit_en = (cfa->dither & IM_CFA_DITHER_FLAG_CLEAR_LOW_4BITS) ? true : false;
+    /*
+     * Always enable compensation to ensure there is pattern output as a reference from the previous
+     * frame when the next frame's comps_level is non-zero.
+     */
+    ctrl1.bits.sw_cfa_comps_en = (cfa->type == IM_CFA_TYPE_A2 && cfa->src1_handle > 0 && cfa->dst1_handle > 0) ? true : false;
+    ctrl1.bits.sw_cfa_pat_out_en = cfa->dst1_handle > 0 ? true : false;
+    switch (dst->format) {
+        case RK_FORMAT_Y4:
+            ctrl1.bits.sw_cfa_out_fmt = RGA2_CFA_4BIT;
+            break;
+        case RK_FORMAT_Y1:
+            ctrl1.bits.sw_cfa_out_fmt = RGA2_CFA_1BIT;
+            break;
+        case RK_FORMAT_Y8:
+        default:
+            ctrl1.bits.sw_cfa_out_fmt = RGA2_CFA_8BIT;
+            break;
+    }
+    ctrl1.bits.sw_cfa_sharp_level = MIN(cfa->sharpen_gain, 127); // [0, 127]
+    ctrl1.bits.sw_cfa_comps_level = MIN(cfa->comps_level, 63); // [0, 63]
+
+    req->cfa_enable = true;
+
+    req->cfa_ctrl0 = ctrl0.value;
+    req->cfa_ctrl1 = ctrl1.value;
+    req->cfa_apattern = a2_pattern.value;
+    req->cfa_dither_coe05 = dither_coe_05.value;
+    req->cfa_dither_coe6b = dither_coe_6b.value;
+
+    switch (cfa->type) {
+        case IM_CFA_TYPE_REGAL:
+        case IM_CFA_TYPE_DEFAULT:
+            if (ctrl1.bits.sw_cfa_pat_out_en)
+                    req->pattern_handle = cfa->dst1_handle;
+
+            break;
+        case IM_CFA_TYPE_A2:
+            if (ctrl1.bits.sw_cfa_comps_en) {
+                    req->comps_handle = cfa->src1_handle;
+                    req->pattern_handle = cfa->dst1_handle;
+            }
+
+            break;
+    }
+
+    return IM_STATUS_SUCCESS;
+}
+
+static int rga_generate_csc_config(struct rga_req *req, rga_info_table_entry *hardware,
+                                   rga_buffer_t *src, rga_buffer_t *src1, rga_buffer_t *dst,
+                                   uint64_t usage) {
+    int ret = IM_STATUS_SUCCESS;
+    uint32_t const_csc_mode = 0;
+    uint32_t mode;
+    bool need_full_csc = false;
+    bool is_blend = (usage & IM_ALPHA_BLEND_MASK) ? true : false;
+    bool is_fill = (usage & IM_COLOR_FILL) ? true : false;
+    struct rga_csc_convert_mode convert_mode = {};
+
+    if (usage & IM_UPDATE_LUT){
+        /* No need CSC for LUT table. */
+        return IM_STATUS_SUCCESS;
+    } else if (is_blend) {
+        /*
+         * Convert to RGB space by default for blending, YUV blending is
+         * currently not supported.
+         */
+        mode = rga_get_csc_mode(hardware,
+                                src->color_space_mode,
+                                IM_RGB_FULL_RANGE);
+        if (mode & IM_YUV_TO_RGB_MASK) {
+            const_csc_mode |= mode & IM_YUV_TO_RGB_MASK;
+        } else if (mode != 0) {
+            IM_LOGE("unsupported CSC, src[%s(%#x)] -> [%s(%#x)], blend requires RGB-based",
+                    string_color_space(src->color_space_mode), src->color_space_mode,
+                    string_color_space(IM_RGB_FULL_RANGE), IM_RGB_FULL_RANGE);
+            return IM_STATUS_NOT_SUPPORTED;
+        }
+
+        if (src1 != NULL) {
+            mode = rga_get_csc_mode(hardware,
+                                    src1->color_space_mode,
+                                    IM_RGB_FULL_RANGE);
+            if (mode != 0) {
+                IM_LOGE("unsupported CSC, src1[%s(%#x)] -> [%s(%#x)], blend requires RGB-based",
+                        string_color_space(src1->color_space_mode), src1->color_space_mode,
+                        string_color_space(IM_RGB_FULL_RANGE), IM_RGB_FULL_RANGE);
+                return IM_STATUS_NOT_SUPPORTED;
+            }
+        }
+
+        mode = rga_get_csc_mode(hardware,
+                                IM_RGB_FULL_RANGE,
+                                dst->color_space_mode);
+        if (mode & IM_RGB_TO_YUV_MASK)
+            const_csc_mode |= mode & IM_RGB_TO_YUV_MASK;
+        else if (mode != 0)
+            need_full_csc = true;
+    } else if (is_fill) {
+        mode = rga_get_csc_mode(hardware,
+                                IM_RGB_FULL_RANGE,
+                                dst->color_space_mode);
+        if (mode & IM_RGB_TO_YUV_MASK)
+            const_csc_mode |= mode & IM_RGB_TO_YUV_MASK;
+        else if (mode != 0)
+            need_full_csc = true;
+    } else {
+        mode = rga_get_csc_mode(hardware,
+                                src->color_space_mode,
+                                dst->color_space_mode);
+        if (mode & (IM_YUV_TO_RGB_MASK | IM_RGB_TO_YUV_MASK)) {
+            const_csc_mode |= mode & (IM_YUV_TO_RGB_MASK | IM_RGB_TO_YUV_MASK);
+        } else if (mode != 0) {
+            /* Prefer the const Y2R + R2Y combo over full CSC, whose
+             * supported combinations vary between hardware. */
+            mode = rga_get_csc_mode(hardware,
+                                    src->color_space_mode,
+                                    IM_RGB_FULL_RANGE);
+            if (mode & IM_YUV_TO_RGB_MASK)
+                const_csc_mode |= mode & IM_YUV_TO_RGB_MASK;
+            else if (mode != 0)
+                need_full_csc = true;
+
+            mode = rga_get_csc_mode(hardware,
+                                    IM_RGB_FULL_RANGE,
+                                    dst->color_space_mode);
+            if (mode & IM_RGB_TO_YUV_MASK)
+                const_csc_mode |= mode & IM_RGB_TO_YUV_MASK;
+            else if (mode != 0)
+                need_full_csc = true;
+
+            if (need_full_csc)
+                const_csc_mode = 0; // reset const_csc_mode if full CSC is needed
+        }
+    }
+
+    /*  When configured as 709_limit, full_csc of RGA2 is preferred. */
+    if ((const_csc_mode & IM_RGB_TO_YUV_MASK) == IM_RGB_TO_YUV_BT709_LIMIT &&
+        (hardware->feature & IM_RGA_SUPPORT_FEATURE_DST_FULL_CSC_MASK))
+        need_full_csc = true;
+
+    req->yuv2rgb_mode = const_csc_mode;
+
+    if (need_full_csc) {
+        if (is_fill || is_blend)
+            rga_setup_default_RGB_color_space_mode(&convert_mode.input);
+        else
+            rga_setup_color_space_mode(&convert_mode.input, src->format, src->color_space_mode);
+
+        rga_setup_color_space_mode(&convert_mode.output, dst->format, dst->color_space_mode);
+
+        convert_mode.pixel_depth = hardware->pixel_depth;
+        switch (hardware->feature & IM_RGA_SUPPORT_FEATURE_DST_FULL_CSC_MASK) {
+            case IM_RGA_SUPPORT_FEATURE_DST_FULL_CSC_V1:
+                convert_mode.coef_integer = 0;
+                convert_mode.coef_precision = 10;
+                break;
+            case IM_RGA_SUPPORT_FEATURE_DST_FULL_CSC_V2:
+                convert_mode.coef_integer = 2;
+                convert_mode.coef_precision = 8;
+                break;
+            case IM_RGA_SUPPORT_FEATURE_DST_FULL_CSC_V3:
+                convert_mode.coef_integer = 2;
+                convert_mode.coef_precision = 10;
+                break;
+            default:
+                IM_LOGW("Unsupported full CSC, feature[%#x]!", hardware->feature);
+                return IM_STATUS_NOT_SUPPORTED;
+        }
+
+        ret = rga_csc_setup_matrix(req, &convert_mode);
+        if (ret != IM_STATUS_SUCCESS)
+            return ret;
+    }
+
+    return IM_STATUS_SUCCESS;
 }
 
 IM_STATUS rga_task_submit(im_job_handle_t job_handle, rga_buffer_t src, rga_buffer_t dst, rga_buffer_t pat,
                           im_rect srect, im_rect drect, im_rect prect,
                           int acquire_fence_fd, int *release_fence_fd,
-                          im_opt_t *opt_ptr, int usage) {
+                          im_opt_t *opt_ptr, uint64_t usage) {
     int ret;
-    int format;
+    uint32_t buffer_mask = 0;
     rga_info_t srcinfo;
     rga_info_t dstinfo;
     rga_info_t patinfo;
@@ -1828,57 +2678,35 @@ IM_STATUS rga_task_submit(im_job_handle_t job_handle, rga_buffer_t src, rga_buff
     memset(&patinfo, 0, sizeof(rga_info_t));
     memset(&req, 0, sizeof(req));
 
-    if (usage & IM_COLOR_FILL) {
-        ret = rga_set_buffer_info("dst", dst, &dstinfo);
-    } else {
-        ret = rga_set_buffer_info("src", src, &srcinfo);
-        ret = rga_set_buffer_info("dst", dst, &dstinfo);
-    }
-
-    if (ret <= 0)
+    ret = rga_task_prepare(&buffer_mask, &src, &dst, &pat, &srect, &drect, &prect, usage);
+    if (ret != IM_STATUS_SUCCESS)
         return (IM_STATUS)ret;
-
-    rga_apply_rect(&src, &srect);
-    format = convert_to_rga_format(src.format);
-    if (format == RK_FORMAT_UNKNOWN) {
-        IM_LOGW("Invaild src format [0x%x]!\n", src.format);
-        return IM_STATUS_NOT_SUPPORTED;
-    }
-    src.format = format;
-
-    rga_set_rect(&srcinfo.rect, srect.x, srect.y, src.width, src.height, src.wstride, src.hstride, src.format);
-
-    rga_apply_rect(&dst, &drect);
-    format = convert_to_rga_format(dst.format);
-    if (format == RK_FORMAT_UNKNOWN) {
-        IM_LOGW("Invaild dst format [0x%x]!\n", dst.format);
-        return IM_STATUS_NOT_SUPPORTED;
-    }
-    dst.format = format;
-
-    rga_set_rect(&dstinfo.rect, drect.x, drect.y, dst.width, dst.height, dst.wstride, dst.hstride, dst.format);
-
-    if (((usage & IM_COLOR_PALETTE) || (usage & IM_ALPHA_BLEND_MASK)) &&
-        rga_is_buffer_valid(pat)) {
-
-        ret = rga_set_buffer_info("src1/pat", pat, &patinfo);
-        if (ret <= 0)
-            return (IM_STATUS)ret;
-
-        rga_apply_rect(&pat, &prect);
-        format = convert_to_rga_format(pat.format);
-        if (format == RK_FORMAT_UNKNOWN) {
-            IM_LOGW("Invaild pat format [0x%x]!\n", pat.format);
-            return IM_STATUS_NOT_SUPPORTED;
-        }
-        pat.format = format;
-
-        rga_set_rect(&patinfo.rect, prect.x, prect.y, pat.width, pat.height, pat.wstride, pat.hstride, pat.format);
-    }
 
     ret = rga_check(src, dst, pat, srect, drect, prect, usage);
     if(ret != IM_STATUS_NOERROR)
         return (IM_STATUS)ret;
+
+    /* setup buffer info */
+    if (buffer_mask & RGA_TASK_BUFFER_SRC_EN) {
+        ret = rga_set_buffer_info((usage & IM_UPDATE_LUT) ? "lut" : "src", src, &srcinfo);
+        if (ret <= 0)
+            return (IM_STATUS)ret;
+        rga_set_rect(&srcinfo.rect, srect.x, srect.y, src.width, src.height, src.wstride, src.hstride, src.format);
+    }
+
+    if (buffer_mask & RGA_TASK_BUFFER_DST_EN) {
+        ret = rga_set_buffer_info("dst", dst, &dstinfo);
+        if (ret <= 0)
+            return (IM_STATUS)ret;
+        rga_set_rect(&dstinfo.rect, drect.x, drect.y, dst.width, dst.height, dst.wstride, dst.hstride, dst.format);
+    }
+
+    if (buffer_mask & RGA_TASK_BUFFER_SRC1_EN) {
+        ret = rga_set_buffer_info("src1/pat", pat, &patinfo);
+        if (ret <= 0)
+            return (IM_STATUS)ret;
+        rga_set_rect(&patinfo.rect, prect.x, prect.y, pat.width, pat.height, pat.wstride, pat.hstride, pat.format);
+    }
 
     /* scaling interpolation */
     if (opt.interp & IM_INTERP_HORIZ_FLAG ||
@@ -1927,7 +2755,7 @@ IM_STATUS rga_task_submit(im_job_handle_t job_handle, rga_buffer_t src, rga_buff
         }
 
         if(srcinfo.rotation ==0)
-            IM_LOGE("rga_im2d: Could not find rotate/flip usage : 0x%x \n", usage);
+            IM_LOGE("rga_im2d: Could not find rotate/flip usage : 0x%" PRIx64 " \n", usage);
     }
 
     /* set 5551 Alpha bit */
@@ -1981,7 +2809,7 @@ IM_STATUS rga_task_submit(im_job_handle_t job_handle, rga_buffer_t src, rga_buff
             srcinfo.blend |= (1 << 12);
 
         if(srcinfo.blend == 0)
-            IM_LOGE("rga_im2d: Could not find blend usage : 0x%x \n", usage);
+            IM_LOGE("rga_im2d: Could not find blend usage : 0x%" PRIx64 " \n", usage);
 
         /* set global alpha */
         srcinfo.blend |= (src.global_alpha & 0xff) << 16;
@@ -2066,7 +2894,7 @@ IM_STATUS rga_task_submit(im_job_handle_t job_handle, rga_buffer_t src, rga_buff
             srcinfo.osd_info.cal_factor.yg_max = opt.osd_config.invert_config.factor.yg_max;
             srcinfo.osd_info.cal_factor.yg_min = opt.osd_config.invert_config.factor.yg_min;
         }
-        srcinfo.osd_info.mode_ctrl.invert_thresh = opt.osd_config.invert_config.threash;
+        srcinfo.osd_info.mode_ctrl.invert_thresh = opt.osd_config.invert_config.threshold;
     }
 
     /* set NN quantize */
@@ -2109,100 +2937,6 @@ IM_STATUS rga_task_submit(im_job_handle_t job_handle, rga_buffer_t src, rga_buff
         }
     }
 
-    /* special config for color space convert */
-    if ((dst.color_space_mode & IM_YUV_TO_RGB_MASK) && (dst.color_space_mode & IM_RGB_TO_YUV_MASK)) {
-        if (rga_is_buffer_valid(pat) &&
-            is_yuv_format(src.format) &&
-            is_rgb_format(pat.format) &&
-            is_yuv_format(dst.format)) {
-            /* When configured as 709_limit, full_csc of RGA2 is preferred. */
-            if (((dst.color_space_mode & IM_RGB_TO_YUV_MASK) == IM_RGB_TO_YUV_BT709_LIMIT) &&
-                (session->hardware_info.feature & IM_RGA_SUPPORT_FEATURE_DST_FULL_CSC)) {
-                dstinfo.color_space_mode = (dst.color_space_mode & IM_YUV_TO_RGB_MASK) | rgb2yuv_709_limit;
-            } else {
-                dstinfo.color_space_mode = dst.color_space_mode;
-            }
-        } else {
-            IM_LOGW("Not yuv + rgb -> yuv does not need for color_sapce_mode R2Y & Y2R, please fix, "
-                    "src_fromat = 0x%x(%s), src1_format = 0x%x(%s), dst_format = 0x%x(%s)",
-                    src.format, translate_format_str(src.format),
-                    pat.format, translate_format_str(pat.format),
-                    dst.format, translate_format_str(dst.format));
-            return IM_STATUS_ILLEGAL_PARAM;
-        }
-    } else if (dst.color_space_mode & (IM_YUV_TO_RGB_MASK)) {
-        if (rga_is_buffer_valid(pat) &&
-            is_yuv_format(src.format) &&
-            is_rgb_format(pat.format) &&
-            is_rgb_format(dst.format)) {
-            dstinfo.color_space_mode = dst.color_space_mode;
-        } else if (is_yuv_format(src.format) &&
-                   is_rgb_format(dst.format)) {
-            dstinfo.color_space_mode = dst.color_space_mode;
-        } else {
-            IM_LOGW("Not yuv to rgb does not need for color_sapce_mode, please fix, "
-                    "src_fromat = 0x%x(%s), src1_format = 0x%x(%s), dst_format = 0x%x(%s)",
-                    src.format, translate_format_str(src.format),
-                    pat.format, rga_is_buffer_valid(pat) ? translate_format_str(pat.format) : "none",
-                    dst.format, translate_format_str(dst.format));
-            return IM_STATUS_ILLEGAL_PARAM;
-        }
-    } else if (dst.color_space_mode & (IM_RGB_TO_YUV_MASK)) {
-        if (rga_is_buffer_valid(pat) &&
-            is_rgb_format(src.format) &&
-            is_rgb_format(pat.format) &&
-            is_yuv_format(dst.format)) {
-            dstinfo.color_space_mode = dst.color_space_mode;
-        } else if (is_rgb_format(src.format) &&
-                   is_yuv_format(dst.format)) {
-            /* When configured as 709_limit, full_csc of RGA2 is preferred. */
-            if (((dst.color_space_mode & IM_RGB_TO_YUV_MASK) == IM_RGB_TO_YUV_BT709_LIMIT) &&
-                (session->hardware_info.feature & IM_RGA_SUPPORT_FEATURE_DST_FULL_CSC)) {
-                dstinfo.color_space_mode = rgb2yuv_709_limit;
-            } else {
-                dstinfo.color_space_mode = dst.color_space_mode;
-            }
-        } else {
-            IM_LOGW("Not rgb to yuv does not need for color_sapce_mode, please fix, "
-                    "src_fromat = 0x%x(%s), src1_format = 0x%x(%s), dst_format = 0x%x(%s)",
-                    src.format, translate_format_str(src.format),
-                    pat.format, rga_is_buffer_valid(pat) ? translate_format_str(pat.format) : "none",
-                    dst.format, translate_format_str(dst.format));
-            return IM_STATUS_ILLEGAL_PARAM;
-        }
-    } else if (src.color_space_mode & IM_FULL_CSC_MASK ||
-               pat.color_space_mode & IM_FULL_CSC_MASK ||
-               dst.color_space_mode & IM_FULL_CSC_MASK) {
-        if (src.color_space_mode == IM_COLOR_SPACE_DEFAULT)
-            src.color_space_mode = rga_get_default_csc_mode(src.format);
-        if (pat.color_space_mode == IM_COLOR_SPACE_DEFAULT)
-            pat.color_space_mode = rga_get_default_csc_mode(pat.format);
-        if (dst.color_space_mode == IM_COLOR_SPACE_DEFAULT)
-            dst.color_space_mode = rga_get_default_csc_mode(dst.format);
-
-        if (rga_is_buffer_valid(pat)) {
-            if (!is_rgb_format(pat.format)) {
-                IM_LOGW("src1/pat channel only support RGBA/RGB format, please fix, "
-                        "src_fromat = 0x%x(%s), src1_format = 0x%x(%s), dst_format = 0x%x(%s)",
-                        src.format, translate_format_str(src.format),
-                        pat.format, rga_is_buffer_valid(pat) ? translate_format_str(pat.format) : "none",
-                        dst.format, translate_format_str(dst.format));
-                return IM_STATUS_ILLEGAL_PARAM;
-            }
-
-            dstinfo.color_space_mode =
-                rga_get_csc_mode(&session->hardware_info,
-                                 src.color_space_mode, pat.color_space_mode);
-            dstinfo.color_space_mode |=
-                rga_get_csc_mode(&session->hardware_info,
-                                 pat.color_space_mode, dst.color_space_mode);
-        } else {
-            dstinfo.color_space_mode =
-                rga_get_csc_mode(&session->hardware_info,
-                                 src.color_space_mode, dst.color_space_mode);
-        }
-    }
-
     if (dst.format == RK_FORMAT_Y4 || dst.format == RK_FORMAT_Y8) {
         switch (dst.color_space_mode) {
             case IM_RGB_TO_Y4 :
@@ -2229,7 +2963,7 @@ IM_STATUS rga_task_submit(im_job_handle_t job_handle, rga_buffer_t src, rga_buff
     }
 
     /* set gauss */
-    if (usage & IM_GAUSS) {
+    if (usage & CONVERT_32BIT_TO_64BIT(IM_GAUSS)) {
         if (usage & IM_HAL_TRANSFORM_MASK) {
             IM_LOGW("Gaussian blur does not support rotation/mirror\n");
             return IM_STATUS_NOT_SUPPORTED;
@@ -2250,7 +2984,7 @@ IM_STATUS rga_task_submit(im_job_handle_t job_handle, rga_buffer_t src, rga_buff
 
     srcinfo.rd_mode = src.rd_mode;
     dstinfo.rd_mode = dst.rd_mode;
-    if (rga_is_buffer_valid(pat))
+    if (buffer_mask & RGA_TASK_BUFFER_SRC1_EN)
         patinfo.rd_mode = pat.rd_mode;
 
     if (usage & IM_ASYNC) {
@@ -2267,8 +3001,8 @@ IM_STATUS rga_task_submit(im_job_handle_t job_handle, rga_buffer_t src, rga_buff
     }
 
     dstinfo.in_fence_fd = acquire_fence_fd;
-    dstinfo.core = opt.core ? opt.core : g_im2d_context.core;
-    dstinfo.priority = opt.priority ? opt.priority : g_im2d_context.priority;
+    dstinfo.core = opt.core ? opt.core : rga_get_thread_state()->config.core;
+    dstinfo.priority = opt.priority ? opt.priority : rga_get_thread_state()->config.priority;
 
     dstinfo.job_handle = job_handle;
 
@@ -2276,9 +3010,15 @@ IM_STATUS rga_task_submit(im_job_handle_t job_handle, rga_buffer_t src, rga_buff
         dstinfo.color = opt.color;
 
         ret = generate_fill_req(&req, &dstinfo);
+    } else if (usage & IM_UPDATE_LUT) {
+        ret = generate_update_lut_req(&req, &srcinfo);
     } else if (usage & IM_COLOR_PALETTE) {
-        ret = generate_color_palette_req(&req, &srcinfo, &dstinfo, &patinfo);
-    } else if ((usage & IM_ALPHA_BLEND_MASK) && rga_is_buffer_valid(pat)) {
+        if (buffer_mask & RGA_TASK_BUFFER_SRC1_EN)
+            ret = generate_color_palette_req(&req, &srcinfo, &dstinfo, &patinfo);
+        else
+            ret = generate_color_palette_req(&req, &srcinfo, &dstinfo, NULL);
+    } else if ((buffer_mask & RGA_TASK_BUFFER_SRC1_EN) &&
+               ((usage & IM_ALPHA_BLEND_MASK) || (usage & IM_CFA))) {
         ret = generate_blit_req(&req, &srcinfo, &dstinfo, &patinfo);
     } else {
         ret = generate_blit_req(&req, &srcinfo, &dstinfo, NULL);
@@ -2293,6 +3033,23 @@ IM_STATUS rga_task_submit(im_job_handle_t job_handle, rga_buffer_t src, rga_buff
         ret = IM_STATUS_FAILED;
         goto release_resource;
     }
+
+    if (usage & IM_CFA) {
+        ret = rga_check_cfa_limit(&src, &dst, &opt.cfa_config);
+        if (ret != IM_STATUS_NOERROR)
+            goto release_resource;
+
+        ret = rga_generate_cfa_config(&req, &src, &dst, &opt.cfa_config);
+        if (ret != IM_STATUS_SUCCESS)
+            goto release_resource;
+    }
+
+    if (buffer_mask & RGA_TASK_BUFFER_SRC1_EN)
+        ret = rga_generate_csc_config(&req, &session->hardware_info, &src, &pat, &dst, usage);
+    else
+        ret = rga_generate_csc_config(&req, &session->hardware_info, &src, NULL, &dst, usage);
+    if (ret != IM_STATUS_SUCCESS)
+        goto release_resource;
 
     if (job_handle > 0) {
         im_rga_job_t *job = NULL;
@@ -2362,7 +3119,7 @@ IM_STATUS rga_task_submit(im_job_handle_t job_handle, rga_buffer_t src, rga_buff
     ret = IM_STATUS_SUCCESS;
 
 release_resource:
-    if (usage & IM_GAUSS && req.gauss_config.coe_ptr != 0)
+    if (usage & CONVERT_32BIT_TO_64BIT(IM_GAUSS) && req.gauss_config.coe_ptr != 0)
         free(u64_to_ptr(req.gauss_config.coe_ptr));
 
     return (IM_STATUS)ret;
@@ -2371,7 +3128,7 @@ release_resource:
 IM_STATUS rga_single_task_submit(rga_buffer_t src, rga_buffer_t dst, rga_buffer_t pat,
                                  im_rect srect, im_rect drect, im_rect prect,
                                  int acquire_fence_fd, int *release_fence_fd,
-                                 im_opt_t *opt_ptr, int usage) {
+                                 im_opt_t *opt_ptr, uint64_t usage) {
     return rga_task_submit(0, src, dst, pat, srect, drect, prect, acquire_fence_fd, release_fence_fd, opt_ptr, usage);
 }
 
@@ -2507,8 +3264,14 @@ IM_STATUS rga_job_submit(im_job_handle_t job_handle, int sync_mode, int acquire_
         ret = IM_STATUS_SUCCESS;
     }
 
-    if ((sync_mode == IM_ASYNC) && release_fence_fd)
-        *release_fence_fd = submit_request.release_fence_fd;
+    if (sync_mode == IM_ASYNC) {
+        if (release_fence_fd)
+            *release_fence_fd = submit_request.release_fence_fd;
+
+        if (session->driver_feature & RGA_DRIVER_FEATURE_USER_CLOSE_FENCE &&
+            acquire_fence_fd >= 0)
+            close(acquire_fence_fd);
+    }
 
 free_job:
     free(job);
@@ -2591,7 +3354,6 @@ int generate_blit_req(struct rga_req *ioc_req, rga_info_t *src, rga_info_t *dst,
     rga_rect_t relSrc1Rect,tmpSrc1Rect;
     unsigned int blend;
     unsigned int yuvToRgbMode;
-    unsigned int r2y_mode = 0, y2r_mode = 0;
     bool perpixelAlpha = 0;
     void *srcBuf = NULL;
     void *dstBuf = NULL;
@@ -3318,46 +4080,24 @@ int generate_blit_req(struct rga_req *ioc_req, rga_info_t *src, rga_info_t *dst,
             if (session->core_version.version[0].minor < 6) {
                 srcMmuFlag = dstMmuFlag = src1MmuFlag = 1;
 
-#if defined(__arm64__) || defined(__aarch64__)
-                NormalRgaSetSrcVirtualInfo(&rgaReg, (unsigned long)srcBuf,
-                                        (unsigned long)srcBuf + srcVirW * srcVirH,
-                                        (unsigned long)srcBuf + srcVirW * srcVirH * 5/4,
+                NormalRgaSetSrcVirtualInfo(&rgaReg, (uintptr_t)srcBuf,
+                                        (uintptr_t)srcBuf + srcVirW * srcVirH,
+                                        (uintptr_t)srcBuf + srcVirW * srcVirH * 5/4,
                                         srcVirW, srcVirH,
                                         RkRgaGetRgaFormat(relSrcRect.format),0);
                 /* src1 */
                 if (src1)
-                    NormalRgaSetPatVirtualInfo(&rgaReg, (unsigned long)src1Buf,
-                                            (unsigned long)src1Buf + src1VirW * src1VirH,
-                                            (unsigned long)src1Buf + src1VirW * src1VirH * 5/4,
+                    NormalRgaSetPatVirtualInfo(&rgaReg, (uintptr_t)src1Buf,
+                                            (uintptr_t)src1Buf + src1VirW * src1VirH,
+                                            (uintptr_t)src1Buf + src1VirW * src1VirH * 5/4,
                                             src1VirW, src1VirH, &clip,
                                             RkRgaGetRgaFormat(relSrc1Rect.format),0);
                 /*dst*/
-                NormalRgaSetDstVirtualInfo(&rgaReg, (unsigned long)dstBuf,
-                                        (unsigned long)dstBuf + dstVirW * dstVirH,
-                                        (unsigned long)dstBuf + dstVirW * dstVirH * 5/4,
+                NormalRgaSetDstVirtualInfo(&rgaReg, (uintptr_t)dstBuf,
+                                        (uintptr_t)dstBuf + dstVirW * dstVirH,
+                                        (uintptr_t)dstBuf + dstVirW * dstVirH * 5/4,
                                         dstVirW, dstVirH, &clip,
                                         RkRgaGetRgaFormat(relDstRect.format),0);
-#else
-                NormalRgaSetSrcVirtualInfo(&rgaReg, (unsigned long)srcBuf,
-                                        (unsigned int)srcBuf + srcVirW * srcVirH,
-                                        (unsigned int)srcBuf + srcVirW * srcVirH * 5/4,
-                                        srcVirW, srcVirH,
-                                        RkRgaGetRgaFormat(relSrcRect.format),0);
-                /* src1 */
-                if (src1)
-                    NormalRgaSetPatVirtualInfo(&rgaReg, (unsigned long)src1Buf,
-                                            (unsigned int)src1Buf + src1VirW * src1VirH,
-                                            (unsigned int)src1Buf + src1VirW * src1VirH * 5/4,
-                                            src1VirW, src1VirH, &clip,
-                                            RkRgaGetRgaFormat(relSrc1Rect.format),0);
-                /*dst*/
-                NormalRgaSetDstVirtualInfo(&rgaReg, (unsigned long)dstBuf,
-                                        (unsigned int)dstBuf + dstVirW * dstVirH,
-                                        (unsigned int)dstBuf + dstVirW * dstVirH * 5/4,
-                                        dstVirW, dstVirH, &clip,
-                                        RkRgaGetRgaFormat(relDstRect.format),0);
-
-#endif
             } else {
                 /*Src*/
                 if (srcFd != -1) {
@@ -3374,19 +4114,11 @@ int generate_blit_req(struct rga_req *ioc_req, rga_info_t *src, rga_info_t *dst,
                         srcMmuFlag = 1;
                     if (src && srcBuf == src->phyAddr)
                         srcMmuFlag = 0;
-#if defined(__arm64__) || defined(__aarch64__)
-                    NormalRgaSetSrcVirtualInfo(&rgaReg, (unsigned long)srcBuf,
-                                            (unsigned long)srcBuf + srcVirW * srcVirH,
-                                            (unsigned long)srcBuf + srcVirW * srcVirH * 5/4,
+                    NormalRgaSetSrcVirtualInfo(&rgaReg, (uintptr_t)srcBuf,
+                                            (uintptr_t)srcBuf + srcVirW * srcVirH,
+                                            (uintptr_t)srcBuf + srcVirW * srcVirH * 5/4,
                                             srcVirW, srcVirH,
                                             RkRgaGetRgaFormat(relSrcRect.format),0);
-#else
-                    NormalRgaSetSrcVirtualInfo(&rgaReg, (unsigned int)srcBuf,
-                                            (unsigned int)srcBuf + srcVirW * srcVirH,
-                                            (unsigned int)srcBuf + srcVirW * srcVirH * 5/4,
-                                            srcVirW, srcVirH,
-                                            RkRgaGetRgaFormat(relSrcRect.format),0);
-#endif
                 }
                 /* src1 */
                 if (src1) {
@@ -3405,19 +4137,11 @@ int generate_blit_req(struct rga_req *ioc_req, rga_info_t *src, rga_info_t *dst,
                             src1MmuFlag = 1;
                         if (src1Buf == src1->phyAddr)
                             src1MmuFlag = 0;
-#if defined(__arm64__) || defined(__aarch64__)
-                        NormalRgaSetPatVirtualInfo(&rgaReg, (unsigned long)src1Buf,
-                                                (unsigned long)src1Buf + src1VirW * src1VirH,
-                                                (unsigned long)src1Buf + src1VirW * src1VirH * 5/4,
+                        NormalRgaSetPatVirtualInfo(&rgaReg, (uintptr_t)src1Buf,
+                                                (uintptr_t)src1Buf + src1VirW * src1VirH,
+                                                (uintptr_t)src1Buf + src1VirW * src1VirH * 5/4,
                                                 src1VirW, src1VirH, &clip,
                                                 RkRgaGetRgaFormat(relSrc1Rect.format),0);
-#else
-                        NormalRgaSetPatVirtualInfo(&rgaReg, (unsigned int)src1Buf,
-                                                (unsigned int)src1Buf + src1VirW * src1VirH,
-                                                (unsigned int)src1Buf + src1VirW * src1VirH * 5/4,
-                                                src1VirW, src1VirH, &clip,
-                                                RkRgaGetRgaFormat(relSrc1Rect.format),0);
-#endif
                     }
                 }
                 /*dst*/
@@ -3436,19 +4160,11 @@ int generate_blit_req(struct rga_req *ioc_req, rga_info_t *src, rga_info_t *dst,
                         dstMmuFlag = 1;
                     if (dst && dstBuf == dst->phyAddr)
                         dstMmuFlag = 0;
-#if defined(__arm64__) || defined(__aarch64__)
-                    NormalRgaSetDstVirtualInfo(&rgaReg, (unsigned long)dstBuf,
-                                            (unsigned long)dstBuf + dstVirW * dstVirH,
-                                            (unsigned long)dstBuf + dstVirW * dstVirH * 5/4,
+                    NormalRgaSetDstVirtualInfo(&rgaReg, (uintptr_t)dstBuf,
+                                            (uintptr_t)dstBuf + dstVirW * dstVirH,
+                                            (uintptr_t)dstBuf + dstVirW * dstVirH * 5/4,
                                             dstVirW, dstVirH, &clip,
                                             RkRgaGetRgaFormat(relDstRect.format),0);
-#else
-                    NormalRgaSetDstVirtualInfo(&rgaReg, (unsigned int)dstBuf,
-                                            (unsigned int)dstBuf + dstVirW * dstVirH,
-                                            (unsigned int)dstBuf + dstVirW * dstVirH * 5/4,
-                                            dstVirW, dstVirH, &clip,
-                                            RkRgaGetRgaFormat(relDstRect.format),0);
-#endif
                 }
             }
 
@@ -3518,60 +4234,6 @@ int generate_blit_req(struct rga_req *ioc_req, rga_info_t *src, rga_info_t *dst,
     NormalRgaSetDstActiveInfo(&rgaReg, dstActW, dstActH, dstXPos, dstYPos);
     if (src1)
         NormalRgaSetPatActiveInfo(&rgaReg, src1ActW, src1ActH, src1XPos, src1YPos);
-
-    /* generate default csc mode */
-    if (src1) {
-        /* special config for yuv + rgb => rgb */
-        /* src0 y2r, src1 bupass, dst bupass */
-        if (NormalRgaIsYuvFormat(RkRgaGetRgaFormat(relSrcRect.format)) &&
-            NormalRgaIsRgbFormat(RkRgaGetRgaFormat(relSrc1Rect.format)) &&
-            NormalRgaIsRgbFormat(RkRgaGetRgaFormat(relDstRect.format)))
-            y2r_mode = IM_YUV_TO_RGB_BT601_LIMIT;
-
-        /* special config for yuv + rgba => yuv on src1 */
-        /* src0 y2r, src1 bupass, dst y2r */
-        if (NormalRgaIsYuvFormat(RkRgaGetRgaFormat(relSrcRect.format)) &&
-            NormalRgaIsRgbFormat(RkRgaGetRgaFormat(relSrc1Rect.format)) &&
-            NormalRgaIsYuvFormat(RkRgaGetRgaFormat(relDstRect.format))) {
-            y2r_mode = IM_YUV_TO_RGB_BT601_LIMIT;
-            r2y_mode = IM_RGB_TO_YUV_BT601_LIMIT;
-        }
-
-        /* special config for rgb + rgb => yuv on dst */
-        /* src0 bupass, src1 bupass, dst y2r */
-        if (NormalRgaIsRgbFormat(RkRgaGetRgaFormat(relSrcRect.format)) &&
-            NormalRgaIsRgbFormat(RkRgaGetRgaFormat(relSrc1Rect.format)) &&
-            NormalRgaIsYuvFormat(RkRgaGetRgaFormat(relDstRect.format)))
-            r2y_mode = IM_RGB_TO_YUV_BT601_LIMIT;
-    } else {
-        /* special config for yuv to rgb */
-        if (NormalRgaIsYuvFormat(RkRgaGetRgaFormat(relSrcRect.format)) &&
-            NormalRgaIsRgbFormat(RkRgaGetRgaFormat(relDstRect.format)))
-            y2r_mode = IM_YUV_TO_RGB_BT601_LIMIT;
-
-        /* special config for rgb to yuv */
-        if (NormalRgaIsRgbFormat(RkRgaGetRgaFormat(relSrcRect.format)) &&
-            NormalRgaIsYuvFormat(RkRgaGetRgaFormat(relDstRect.format)))
-            r2y_mode = IM_RGB_TO_YUV_BT601_LIMIT;
-    }
-
-    if (dst->color_space_mode & IM_YUV_TO_RGB_MASK)
-        y2r_mode = dst->color_space_mode & IM_YUV_TO_RGB_MASK;
-    if (dst->color_space_mode & IM_RGB_TO_YUV_MASK)
-        r2y_mode = dst->color_space_mode & IM_RGB_TO_YUV_MASK;
-
-    if (dst->color_space_mode & full_csc_mask) {
-        ret = NormalRgaFullColorSpaceConvert(&rgaReg, dst->color_space_mode & full_csc_mask);
-        if (ret < 0) {
-            ALOGE("Not support full csc mode [%x]\n", dst->color_space_mode & full_csc_mask);
-            return -EINVAL;
-        }
-
-        if ((dst->color_space_mode & full_csc_mask) == rgb2yuv_709_limit)
-            r2y_mode = IM_RGB_TO_YUV_BT709_LIMIT;
-    }
-
-    yuvToRgbMode = r2y_mode | y2r_mode;
 
     /* mode
      * interp:set different algorithm to scale.
@@ -3794,21 +4456,12 @@ int generate_fill_req(struct rga_req *ioc_req, rga_info_t *dst) {
     switch (session->driver_type) {
         case RGA_DRIVER_IOC_RGA1:
             if (session->core_version.version[0].minor < 6) {
-#if defined(__arm64__) || defined(__aarch64__)
                 /*dst*/
-                NormalRgaSetDstVirtualInfo(&rgaReg, (unsigned long)dstBuf,
-                                        (unsigned long)dstBuf + dstVirW * dstVirH,
-                                        (unsigned long)dstBuf + dstVirW * dstVirH * 5/4,
+                NormalRgaSetDstVirtualInfo(&rgaReg, (uintptr_t)dstBuf,
+                                        (uintptr_t)dstBuf + dstVirW * dstVirH,
+                                        (uintptr_t)dstBuf + dstVirW * dstVirH * 5/4,
                                         dstVirW, dstVirH, &clip,
                                         RkRgaGetRgaFormat(relDstRect.format),0);
-#else
-                /*dst*/
-                NormalRgaSetDstVirtualInfo(&rgaReg, (unsigned int)dstBuf,
-                                        (unsigned int)dstBuf + dstVirW * dstVirH,
-                                        (unsigned int)dstBuf + dstVirW * dstVirH * 5/4,
-                                        dstVirW, dstVirH, &clip,
-                                        RkRgaGetRgaFormat(relDstRect.format),0);
-#endif
             } else {
                 /*dst*/
                 if (dstFd != -1) {
@@ -3826,19 +4479,11 @@ int generate_fill_req(struct rga_req *ioc_req, rga_info_t *dst) {
                         dstMmuFlag = 1;
                     if (dst && dstBuf == dst->phyAddr)
                         dstMmuFlag = 0;
-#if defined(__arm64__) || defined(__aarch64__)
-                    NormalRgaSetDstVirtualInfo(&rgaReg, (unsigned long)dstBuf,
-                                            (unsigned long)dstBuf + dstVirW * dstVirH,
-                                            (unsigned long)dstBuf + dstVirW * dstVirH * 5/4,
+                    NormalRgaSetDstVirtualInfo(&rgaReg, (uintptr_t)dstBuf,
+                                            (uintptr_t)dstBuf + dstVirW * dstVirH,
+                                            (uintptr_t)dstBuf + dstVirW * dstVirH * 5/4,
                                             dstVirW, dstVirH, &clip,
                                             RkRgaGetRgaFormat(relDstRect.format),0);
-#else
-                    NormalRgaSetDstVirtualInfo(&rgaReg, (unsigned int)dstBuf,
-                                            (unsigned int)dstBuf + dstVirW * dstVirH,
-                                            (unsigned int)dstBuf + dstVirW * dstVirH * 5/4,
-                                            dstVirW, dstVirH, &clip,
-                                            RkRgaGetRgaFormat(relDstRect.format),0);
-        #endif
                 }
             }
 
@@ -3865,13 +4510,6 @@ int generate_fill_req(struct rga_req *ioc_req, rga_info_t *dst) {
 
             break;
     }
-
-    if (NormalRgaIsYuvFormat(RkRgaGetRgaFormat(relDstRect.format))) {
-        rgaReg.yuv2rgb_mode |= 0x2 << 2;
-    }
-
-    if(dst->color_space_mode > 0)
-        rgaReg.yuv2rgb_mode = dst->color_space_mode;
 
     NormalRgaSetDstActiveInfo(&rgaReg, dstActW, dstActH, dstXPos, dstYPos);
 
@@ -4234,44 +4872,23 @@ int generate_color_palette_req(struct rga_req *ioc_req, rga_info_t *src, rga_inf
             if (session->core_version.version[0].minor < 6) {
                 srcMmuFlag = dstMmuFlag = lutMmuFlag = 1;
 
-#if defined(__arm64__) || defined(__aarch64__)
-                NormalRgaSetSrcVirtualInfo(&rgaReg, (unsigned long)srcBuf,
-                                        (unsigned long)srcBuf + srcVirW * srcVirH,
-                                        (unsigned long)srcBuf + srcVirW * srcVirH * 5/4,
+                NormalRgaSetSrcVirtualInfo(&rgaReg, (uintptr_t)srcBuf,
+                                        (uintptr_t)srcBuf + srcVirW * srcVirH,
+                                        (uintptr_t)srcBuf + srcVirW * srcVirH * 5/4,
                                         srcVirW, srcVirH,
                                         RkRgaGetRgaFormat(relSrcRect.format),0);
                 /*dst*/
-                NormalRgaSetDstVirtualInfo(&rgaReg, (unsigned long)dstBuf,
-                                        (unsigned long)dstBuf + dstVirW * dstVirH,
-                                        (unsigned long)dstBuf + dstVirW * dstVirH * 5/4,
+                NormalRgaSetDstVirtualInfo(&rgaReg, (uintptr_t)dstBuf,
+                                        (uintptr_t)dstBuf + dstVirW * dstVirH,
+                                        (uintptr_t)dstBuf + dstVirW * dstVirH * 5/4,
                                         dstVirW, dstVirH, &clip,
                                         RkRgaGetRgaFormat(relDstRect.format),0);
                 /*lut*/
-                NormalRgaSetPatVirtualInfo(&rgaReg, (unsigned long)lutBuf,
-                                        (unsigned long)lutBuf + lutVirW * lutVirH,
-                                        (unsigned long)lutBuf + lutVirW * lutVirH * 5/4,
+                NormalRgaSetPatVirtualInfo(&rgaReg, (uintptr_t)lutBuf,
+                                        (uintptr_t)lutBuf + lutVirW * lutVirH,
+                                        (uintptr_t)lutBuf + lutVirW * lutVirH * 5/4,
                                         lutVirW, lutVirH, &clip,
                                         RkRgaGetRgaFormat(relLutRect.format),0);
-#else
-                NormalRgaSetSrcVirtualInfo(&rgaReg, (unsigned long)srcBuf,
-                                        (unsigned int)srcBuf + srcVirW * srcVirH,
-                                        (unsigned int)srcBuf + srcVirW * srcVirH * 5/4,
-                                        srcVirW, srcVirH,
-                                        RkRgaGetRgaFormat(relSrcRect.format),0);
-                /*dst*/
-                NormalRgaSetDstVirtualInfo(&rgaReg, (unsigned long)dstBuf,
-                                        (unsigned int)dstBuf + dstVirW * dstVirH,
-                                        (unsigned int)dstBuf + dstVirW * dstVirH * 5/4,
-                                        dstVirW, dstVirH, &clip,
-                                        RkRgaGetRgaFormat(relDstRect.format),0);
-                /*lut*/
-                NormalRgaSetPatVirtualInfo(&rgaReg, (unsigned long)lutBuf,
-                                        (unsigned int)lutBuf + lutVirW * lutVirH,
-                                        (unsigned int)lutBuf + lutVirW * lutVirH * 5/4,
-                                        lutVirW, lutVirH, &clip,
-                                        RkRgaGetRgaFormat(relLutRect.format),0);
-
-#endif
             } else {
                 /*Src*/
                 if (srcFd != -1) {
@@ -4288,19 +4905,11 @@ int generate_color_palette_req(struct rga_req *ioc_req, rga_info_t *src, rga_inf
                         srcMmuFlag = 1;
                     if (src && srcBuf == src->phyAddr)
                         srcMmuFlag = 0;
-#if defined(__arm64__) || defined(__aarch64__)
-                    NormalRgaSetSrcVirtualInfo(&rgaReg, (unsigned long)srcBuf,
-                                            (unsigned long)srcBuf + srcVirW * srcVirH,
-                                            (unsigned long)srcBuf + srcVirW * srcVirH * 5/4,
+                    NormalRgaSetSrcVirtualInfo(&rgaReg, (uintptr_t)srcBuf,
+                                            (uintptr_t)srcBuf + srcVirW * srcVirH,
+                                            (uintptr_t)srcBuf + srcVirW * srcVirH * 5/4,
                                             srcVirW, srcVirH,
                                             RkRgaGetRgaFormat(relSrcRect.format),0);
-#else
-                    NormalRgaSetSrcVirtualInfo(&rgaReg, (unsigned int)srcBuf,
-                                            (unsigned int)srcBuf + srcVirW * srcVirH,
-                                            (unsigned int)srcBuf + srcVirW * srcVirH * 5/4,
-                                            srcVirW, srcVirH,
-                                            RkRgaGetRgaFormat(relSrcRect.format),0);
-#endif
                 }
                 /*dst*/
                 if (dstFd != -1) {
@@ -4318,19 +4927,11 @@ int generate_color_palette_req(struct rga_req *ioc_req, rga_info_t *src, rga_inf
                         dstMmuFlag = 1;
                     if (dst && dstBuf == dst->phyAddr)
                         dstMmuFlag = 0;
-#if defined(__arm64__) || defined(__aarch64__)
-                    NormalRgaSetDstVirtualInfo(&rgaReg, (unsigned long)dstBuf,
-                                            (unsigned long)dstBuf + dstVirW * dstVirH,
-                                            (unsigned long)dstBuf + dstVirW * dstVirH * 5/4,
+                    NormalRgaSetDstVirtualInfo(&rgaReg, (uintptr_t)dstBuf,
+                                            (uintptr_t)dstBuf + dstVirW * dstVirH,
+                                            (uintptr_t)dstBuf + dstVirW * dstVirH * 5/4,
                                             dstVirW, dstVirH, &clip,
                                             RkRgaGetRgaFormat(relDstRect.format),0);
-#else
-                    NormalRgaSetDstVirtualInfo(&rgaReg, (unsigned int)dstBuf,
-                                            (unsigned int)dstBuf + dstVirW * dstVirH,
-                                            (unsigned int)dstBuf + dstVirW * dstVirH * 5/4,
-                                            dstVirW, dstVirH, &clip,
-                                            RkRgaGetRgaFormat(relDstRect.format),0);
-#endif
                 }
                 /*lut*/
                 if (lutFd != -1) {
@@ -4348,19 +4949,11 @@ int generate_color_palette_req(struct rga_req *ioc_req, rga_info_t *src, rga_inf
                         lutMmuFlag = 1;
                     if (lut && lutBuf == lut->phyAddr)
                         lutMmuFlag = 0;
-#if defined(__arm64__) || defined(__aarch64__)
-                    NormalRgaSetPatVirtualInfo(&rgaReg, (unsigned long)lutBuf,
-                                            (unsigned long)lutBuf + lutVirW * lutVirH,
-                                            (unsigned long)lutBuf + lutVirW * lutVirH * 5/4,
+                    NormalRgaSetPatVirtualInfo(&rgaReg, (uintptr_t)lutBuf,
+                                            (uintptr_t)lutBuf + lutVirW * lutVirH,
+                                            (uintptr_t)lutBuf + lutVirW * lutVirH * 5/4,
                                             lutVirW, lutVirH, &clip,
                                             RkRgaGetRgaFormat(relLutRect.format),0);
-#else
-                    NormalRgaSetPatVirtualInfo(&rgaReg, (unsigned int)lutBuf,
-                                            (unsigned int)lutBuf + lutVirW * lutVirH,
-                                            (unsigned int)lutBuf + lutVirW * lutVirH * 5/4,
-                                            lutVirW, lutVirH, &clip,
-                                            RkRgaGetRgaFormat(relLutRect.format),0);
-#endif
                 }
             }
 
@@ -4401,45 +4994,24 @@ int generate_color_palette_req(struct rga_req *ioc_req, rga_info_t *src, rga_inf
             if (lut && lutFd == lut->fd)
                 lutMmuFlag = lut->mmuFlag ? 1 : 0;
 
-    #if defined(__arm64__) || defined(__aarch64__)
             NormalRgaSetSrcVirtualInfo(&rgaReg, srcFd != -1 ? srcFd : 0,
-                                    (unsigned long)srcBuf,
-                                    (unsigned long)srcBuf + srcVirW * srcVirH,
+                                    (uintptr_t)srcBuf,
+                                    (uintptr_t)srcBuf + srcVirW * srcVirH,
                                     srcVirW, srcVirH,
                                     RkRgaGetRgaFormat(relSrcRect.format),0);
             /*dst*/
             NormalRgaSetDstVirtualInfo(&rgaReg, dstFd != -1 ? dstFd : 0,
-                                    (unsigned long)dstBuf,
-                                    (unsigned long)dstBuf + dstVirW * dstVirH,
+                                    (uintptr_t)dstBuf,
+                                    (uintptr_t)dstBuf + dstVirW * dstVirH,
                                     dstVirW, dstVirH, &clip,
                                     RkRgaGetRgaFormat(relDstRect.format),0);
 
             /*lut*/
             NormalRgaSetPatVirtualInfo(&rgaReg, lutFd != -1 ? lutFd : 0,
-                                    (unsigned long)lutBuf,
-                                    (unsigned long)lutBuf + lutVirW * lutVirH,
+                                    (uintptr_t)lutBuf,
+                                    (uintptr_t)lutBuf + lutVirW * lutVirH,
                                     lutVirW, lutVirH, &clip,
                                     RkRgaGetRgaFormat(relLutRect.format),0);
-    #else
-            NormalRgaSetSrcVirtualInfo(&rgaReg, srcFd != -1 ? srcFd : 0,
-                                    (unsigned int)srcBuf,
-                                    (unsigned int)srcBuf + srcVirW * srcVirH,
-                                    srcVirW, srcVirH,
-                                    RkRgaGetRgaFormat(relSrcRect.format),0);
-            /*dst*/
-            NormalRgaSetDstVirtualInfo(&rgaReg, dstFd != -1 ? dstFd : 0,
-                                    (unsigned int)dstBuf,
-                                    (unsigned int)dstBuf + dstVirW * dstVirH,
-                                    dstVirW, dstVirH, &clip,
-                                    RkRgaGetRgaFormat(relDstRect.format),0);
-            /*lut*/
-            NormalRgaSetPatVirtualInfo(&rgaReg, lutFd != -1 ? lutFd : 0,
-                                    (unsigned int)lutBuf,
-                                    (unsigned int)lutBuf + lutVirW * lutVirH,
-                                    lutVirW, lutVirH, &clip,
-                                    RkRgaGetRgaFormat(relLutRect.format),0);
-
-    #endif
             break;
     }
 
@@ -4512,3 +5084,184 @@ int generate_color_palette_req(struct rga_req *ioc_req, rga_info_t *src, rga_inf
     return 0;
 }
 
+int generate_update_lut_req(struct rga_req *ioc_req, rga_info_t *lut) {
+    int lutVirW ,lutVirH ,lutActW ,lutActH ,lutXPos ,lutYPos;
+    int lutType ,lutMmuFlag;
+    int lutFd = -1;
+    int ret = 0;
+    rga_rect_t relLutRect, tmpLutRect;
+    struct rga_req rgaReg;
+    void *lutBuf = NULL;
+    RECT clip;
+
+    rga_session_t *session;
+
+    session = get_rga_session();
+    if (IS_ERR(session))
+        return (IM_STATUS)PTR_ERR(session);
+
+    //init
+    memset(&rgaReg, 0, sizeof(struct rga_req));
+    rgaReg.feature.user_close_fence = true;
+
+    lutType = lutMmuFlag = 0;
+
+#if NORMAL_API_LOG_EN
+    /* print debug log by setting property vendor.rga.log as 1 */
+    is_debug_log();
+    if(is_out_log())
+    ALOGD("<<<<-------- print rgaLog -------->>>>");
+#endif
+
+     /* get effective area from src、dst and lut, if the area is empty, choose to get parameter from handle. */
+    if (lut)
+        memcpy(&relLutRect, &lut->rect, sizeof(rga_rect_t));
+
+    lutFd = -1;
+
+#if NORMAL_API_LOG_EN
+    if(is_out_log()) {
+        ALOGD("lut->hnd = 0x%lx \n", (unsigned long)lut->hnd);
+        ALOGD("lut: Fd = %.2d , phyAddr = %p , virAddr = %p\n",lut->fd,lut->phyAddr,lut->virAddr);
+    }
+#endif
+
+    if (lut->handle > 0)
+        /* This will mark the use of handle */
+        rgaReg.handle_flag |= 1;
+
+    /*********** get lut addr *************/
+    if (lut && lut->handle) {
+        /* In order to minimize changes, the handle here will reuse the variable of Fd. */
+        lutFd = lut->handle;
+    } else if (lut && lut->phyAddr) {
+        lutBuf = lut->phyAddr;
+    } else if (lut && lut->fd > 0) {
+        lutFd = lut->fd;
+        lut->mmuFlag = 1;
+    } else if (lut && lut->virAddr) {
+        lutBuf = lut->virAddr;
+        lut->mmuFlag = 1;
+    }
+#ifdef ANDROID
+    else if (lut && lut->hnd) {
+#ifndef RK3188
+        /* RK3188 is special, cannot configure rga through fd. */
+        RkRgaGetHandleFd(lut->hnd, &lutFd);
+#endif
+#ifndef ANDROID_8
+        if (lutFd < 0 || lutFd == 0) {
+            RkRgaGetHandleMapAddress(lut->hnd, &lutBuf);
+        }
+#endif
+        if ((lutFd < 0 || lutFd == 0) && lutBuf == NULL) {
+            ALOGE("No lut address,not using update palette table mode.\n");
+            printf("No lut address,not using update palette table mode.\n");
+        }
+        else {
+            lutType = 1;
+        }
+
+        ALOGD("lut->mmuFlag = %d", lut->mmuFlag);
+    }
+
+    if (!isRectValid(relLutRect)) {
+        ret = NormalRgaGetRect(lut->hnd, &tmpLutRect);
+        if (ret) {
+            ALOGE("lut handleGetRect fail ,ret = %d,hnd=%p", ret, &lut->hnd);
+            printf("lut handleGetRect fail ,ret = %d,hnd=%p", ret, &lut->hnd);
+        }
+        memcpy(&relLutRect, &tmpLutRect, sizeof(rga_rect_t));
+    }
+#endif
+
+    /* Old rga driver cannot support fd as zero. */
+    if (lutFd == 0)
+        lutFd = -1;
+
+#if NORMAL_API_LOG_EN
+    if(is_out_log()) {
+        ALOGD("lut: Fd = %.2d , buf = %p, mmuFlag = %d, mmuType = %d\n", lutFd, lutBuf, lut->mmuFlag, lutType);
+    }
+#endif
+
+    relLutRect.format = RkRgaCompatibleFormat(relLutRect.format);
+
+
+    /* do some check, check the area of LUT whether is effective. */
+    if (lut) {
+        ret = checkRectForRga(relLutRect);
+        if (ret) {
+            printf("Error lutRect\n");
+            ALOGE("[%s,%d]Error lutRect \n", __func__, __LINE__);
+            return ret;
+        }
+    }
+
+    lutVirW = relLutRect.wstride;
+    lutVirH = relLutRect.hstride;
+    lutXPos = relLutRect.xoffset;
+    lutYPos = relLutRect.yoffset;
+    lutActW = relLutRect.width;
+    lutActH = relLutRect.height;
+
+    switch (session->driver_type) {
+        case RGA_DRIVER_IOC_RGA2:
+        case RGA_DRIVER_IOC_MULTI_RGA:
+        default:
+            if (lut && lut->hnd)
+                lutMmuFlag = lutType ? 1 : 0;
+            if (lut && lutBuf == lut->virAddr)
+                lutMmuFlag = 1;
+            if (lut && lutBuf == lut->phyAddr)
+                lutMmuFlag = 0;
+            if (lutFd != -1)
+                lutMmuFlag = lutType ? 1 : 0;
+            if (lut && lutFd == lut->fd)
+                lutMmuFlag = lut->mmuFlag ? 1 : 0;
+
+            NormalRgaSetPatVirtualInfo(&rgaReg, lutFd != -1 ? lutFd : 0,
+                                    (uintptr_t)lutBuf,
+                                    (uintptr_t)lutBuf + lutVirW * lutVirH,
+                                    lutVirW, lutVirH, &clip,
+                                    RkRgaGetRgaFormat(relLutRect.format),0);
+            break;
+    }
+
+    /* set effective area of LUT. */
+    NormalRgaSetPatActiveInfo(&rgaReg, lutActW, lutActH, lutXPos, lutYPos);
+
+    if (lutMmuFlag) {
+        NormalRgaMmuInfo(&rgaReg, 1, 0, 0, 0, 0, 2);
+        /*set lut mmu_flag*/
+        if (lutMmuFlag) {
+            rgaReg.mmu_info.mmu_flag |= (0x1 << 11);
+            rgaReg.mmu_info.mmu_flag |= (0x1 << 9);
+        }
+
+    }
+
+#if NORMAL_API_LOG_EN
+    if(is_out_log()) {
+        ALOGD("lutMmuFlag = %d\n", lutMmuFlag);
+        ALOGD("<<<<-------- rgaReg -------->>>>\n");
+        NormalRgaLogOutRgaReq(rgaReg);
+    }
+#endif
+
+    /* rga3 rd_mode */
+    /* If rd_mode is not configured, raster mode is executed by default. */
+    if (lut)
+        rgaReg.pat.rd_mode = lut->rd_mode ? lut->rd_mode : raster_mode;
+
+    rgaReg.in_fence_fd = lut->in_fence_fd;
+    rgaReg.core = lut->core;
+    rgaReg.priority = lut->priority;
+
+    rgaReg.fading.g = 0xff;
+    rgaReg.render_mode = update_palette_table_mode;
+
+    memcpy(ioc_req, &rgaReg, sizeof(rgaReg));
+
+    return 0;
+}
